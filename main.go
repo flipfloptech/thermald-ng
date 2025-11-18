@@ -5,6 +5,7 @@ import (
 	"io/ioutil"
 	"log"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,12 +14,9 @@ import (
 )
 
 var (
-	thresholdTemp      = 80.0 // °C
-	buffer             = 5.0  // °C hysteresis
-	pollInterval       = 5 * time.Second
-	configuredMinFreq  = 0      // kHz, 0 means use detected min
-	configuredMaxFreq  = 0      // kHz, 0 means use detected max
-	configuredStepFreq = 100000 // kHz, frequency step
+	thresholdTemp = 80.0 // °C
+	buffer        = 5.0  // °C hysteresis
+	pollInterval  = 5 * time.Second
 )
 
 func init() {
@@ -37,21 +35,6 @@ func init() {
 			pollInterval = val
 		}
 	}
-	if env := os.Getenv("QCOMTHERMALD_MIN_FREQ"); env != "" {
-		if val, err := strconv.Atoi(env); err == nil {
-			configuredMinFreq = val
-		}
-	}
-	if env := os.Getenv("QCOMTHERMALD_MAX_FREQ"); env != "" {
-		if val, err := strconv.Atoi(env); err == nil {
-			configuredMaxFreq = val
-		}
-	}
-	if env := os.Getenv("QCOMTHERMALD_STEP_FREQ"); env != "" {
-		if val, err := strconv.Atoi(env); err == nil {
-			configuredStepFreq = val
-		}
-	}
 }
 
 func readFile(path string) (string, error) {
@@ -64,6 +47,24 @@ func readFile(path string) (string, error) {
 
 func writeFile(path, content string) error {
 	return ioutil.WriteFile(path, []byte(content), 0644)
+}
+
+func getAvailableFreqs() ([]int, error) {
+	str, err := readFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies")
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Fields(str)
+	freqs := make([]int, len(parts))
+	for i, p := range parts {
+		freqs[i], err = strconv.Atoi(p)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Sort ascending
+	sort.Ints(freqs)
+	return freqs, nil
 }
 
 func getCurrentMaxFreq() (int, error) {
@@ -153,56 +154,54 @@ func setMaxFreq(freq int) error {
 
 func main() {
 	flag.Usage = func() {
-		minFreq, maxFreq, err := getCPUFreqs()
+		availableFreqs, err := getAvailableFreqs()
 		if err != nil {
-			fmt.Printf("Failed to get CPU freqs: %v\n", err)
+			fmt.Printf("Failed to get available frequencies: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Printf("Usage of %s:\n", os.Args[0])
 		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f, env: QCOMTHERMALD_BUFFER)\n", buffer)
-		fmt.Printf("  -max-freq int\n        Maximum frequency in kHz (default %d, detected max %d kHz, env: QCOMTHERMALD_MAX_FREQ)\n", configuredMaxFreq, maxFreq)
-		fmt.Printf("  -min-freq int\n        Minimum frequency in kHz (default %d, detected min %d kHz, env: QCOMTHERMALD_MIN_FREQ)\n", configuredMinFreq, minFreq)
 		fmt.Printf("  -poll duration\n        Poll interval (default %s, env: QCOMTHERMALD_POLL_INTERVAL)\n", pollInterval)
-		fmt.Printf("  -step-freq int\n        Frequency step in kHz (default %d, env: QCOMTHERMALD_STEP_FREQ)\n", configuredStepFreq)
 		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f, env: QCOMTHERMALD_THRESHOLD_TEMP)\n", thresholdTemp)
+		fmt.Printf("Available CPU frequencies: %v kHz\n", availableFreqs)
 	}
 
 	flag.Float64Var(&thresholdTemp, "threshold", thresholdTemp, "Threshold temperature in °C")
 	flag.Float64Var(&buffer, "buffer", buffer, "Hysteresis buffer in °C")
 	flag.DurationVar(&pollInterval, "poll", pollInterval, "Poll interval")
-	flag.IntVar(&configuredMinFreq, "min-freq", configuredMinFreq, "Minimum frequency in kHz (0 to use detected min)")
-	flag.IntVar(&configuredMaxFreq, "max-freq", configuredMaxFreq, "Maximum frequency in kHz (0 to use detected max)")
-	flag.IntVar(&configuredStepFreq, "step-freq", configuredStepFreq, "Frequency step in kHz")
 	flag.Parse()
 
-	minFreq, maxFreq, err := getCPUFreqs()
+	availableFreqs, err := getAvailableFreqs()
 	if err != nil {
-		log.Fatalf("Failed to get CPU freqs: %v", err)
+		log.Fatalf("Failed to get available frequencies: %v", err)
 	}
 
-	effectiveMinFreq := minFreq
-	if configuredMinFreq > 0 && configuredMinFreq >= minFreq && configuredMinFreq <= maxFreq {
-		effectiveMinFreq = configuredMinFreq
-	} else if configuredMinFreq > 0 {
-		log.Printf("Configured min freq %d kHz out of range [%d, %d], using detected min %d kHz", configuredMinFreq, minFreq, maxFreq, minFreq)
+	minIndex := 0
+	maxIndex := len(availableFreqs) - 1
+
+	log.Printf("Available frequencies: %v", availableFreqs)
+	log.Printf("Using full frequency range: %d to %d kHz", availableFreqs[minIndex], availableFreqs[maxIndex])
+
+	// Get current max freq to set initial index
+	currentMax, err := getCurrentMaxFreq()
+	currentIndex := maxIndex
+	if err != nil {
+		log.Printf("Failed to get current max freq, starting at max: %v", err)
+	} else {
+		currentIndex = -1
+		for i, f := range availableFreqs {
+			if f == currentMax {
+				currentIndex = i
+				break
+			}
+		}
+		if currentIndex == -1 {
+			log.Printf("Current max freq %d kHz not in available list, starting at max", currentMax)
+			currentIndex = maxIndex
+		} else {
+			log.Printf("Starting with current max freq: %d kHz (index %d)", currentMax, currentIndex)
+		}
 	}
-
-	effectiveMaxFreq := maxFreq
-	if configuredMaxFreq > 0 && configuredMaxFreq >= minFreq && configuredMaxFreq <= maxFreq {
-		effectiveMaxFreq = configuredMaxFreq
-	} else if configuredMaxFreq > 0 {
-		log.Printf("Configured max freq %d kHz out of range [%d, %d], using detected max %d kHz", configuredMaxFreq, minFreq, maxFreq, maxFreq)
-	}
-
-	effectiveStepFreq := configuredStepFreq
-	if effectiveStepFreq <= 0 {
-		log.Fatalf("Step frequency must be positive, got %d", effectiveStepFreq)
-	}
-
-	log.Printf("Hardware min freq: %d kHz, max freq: %d kHz", minFreq, maxFreq)
-	log.Printf("Effective min freq: %d kHz, max freq: %d kHz, step: %d kHz", effectiveMinFreq, effectiveMaxFreq, effectiveStepFreq)
-
-	currentMaxFreq := effectiveMaxFreq
 	for {
 		temp, err := getCPUTemp()
 		if err != nil {
@@ -213,39 +212,35 @@ func main() {
 
 		extra := ""
 		if temp > thresholdTemp+buffer {
-			if currentMaxFreq > effectiveMinFreq {
-				oldFreq := currentMaxFreq
-				currentMaxFreq -= effectiveStepFreq
-				if currentMaxFreq < effectiveMinFreq {
-					currentMaxFreq = effectiveMinFreq
-				}
-				if err := setMaxFreq(currentMaxFreq); err != nil {
+			if currentIndex > minIndex {
+				oldFreq := availableFreqs[currentIndex]
+				currentIndex--
+				newFreq := availableFreqs[currentIndex]
+				if err := setMaxFreq(newFreq); err != nil {
 					log.Printf("Failed to set freq: %v", err)
 				} else {
 					actual, err := getCurrentMaxFreq()
 					if err != nil {
 						log.Printf("Failed to read back freq: %v", err)
-						actual = currentMaxFreq
+						actual = newFreq
 					}
-					extra = fmt.Sprintf(" (throttling: %d -> %d kHz, actual %d kHz)", oldFreq, currentMaxFreq, actual)
+					extra = fmt.Sprintf(" (throttling: %d -> %d kHz, actual %d kHz)", oldFreq, newFreq, actual)
 				}
 			}
 		} else if temp < thresholdTemp-buffer {
-			if currentMaxFreq < effectiveMaxFreq {
-				oldFreq := currentMaxFreq
-				currentMaxFreq += effectiveStepFreq
-				if currentMaxFreq > effectiveMaxFreq {
-					currentMaxFreq = effectiveMaxFreq
-				}
-				if err := setMaxFreq(currentMaxFreq); err != nil {
+			if currentIndex < maxIndex {
+				oldFreq := availableFreqs[currentIndex]
+				currentIndex++
+				newFreq := availableFreqs[currentIndex]
+				if err := setMaxFreq(newFreq); err != nil {
 					log.Printf("Failed to set freq: %v", err)
 				} else {
 					actual, err := getCurrentMaxFreq()
 					if err != nil {
 						log.Printf("Failed to read back freq: %v", err)
-						actual = currentMaxFreq
+						actual = newFreq
 					}
-					extra = fmt.Sprintf(" (restoring: %d -> %d kHz, actual %d kHz)", oldFreq, currentMaxFreq, actual)
+					extra = fmt.Sprintf(" (restoring: %d -> %d kHz, actual %d kHz)", oldFreq, newFreq, actual)
 				}
 			}
 		}
