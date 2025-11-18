@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
 	"sort"
@@ -38,7 +37,7 @@ func init() {
 }
 
 func readFile(path string) (string, error) {
-	data, err := ioutil.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
@@ -46,7 +45,7 @@ func readFile(path string) (string, error) {
 }
 
 func writeFile(path, content string) error {
-	return ioutil.WriteFile(path, []byte(content), 0644)
+	return os.WriteFile(path, []byte(content), 0644)
 }
 
 func getAvailableFreqs() ([]int, error) {
@@ -75,29 +74,9 @@ func getCurrentMaxFreq() (int, error) {
 	return strconv.Atoi(str)
 }
 
-func getCPUFreqs() (minFreq, maxFreq int, err error) {
-	minStr, err := readFile("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq")
-	if err != nil {
-		return 0, 0, err
-	}
-	maxStr, err := readFile("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-	if err != nil {
-		return 0, 0, err
-	}
-	minFreq, err = strconv.Atoi(minStr)
-	if err != nil {
-		return 0, 0, err
-	}
-	maxFreq, err = strconv.Atoi(maxStr)
-	if err != nil {
-		return 0, 0, err
-	}
-	return minFreq, maxFreq, nil
-}
-
 func getCPUTemp() (float64, error) {
 	thermalDir := "/sys/class/thermal"
-	entries, err := ioutil.ReadDir(thermalDir)
+	entries, err := os.ReadDir(thermalDir)
 	if err != nil {
 		return 0, err
 	}
@@ -137,7 +116,7 @@ func getCPUTemp() (float64, error) {
 }
 
 func setMaxFreq(freq int) error {
-	cpus, err := ioutil.ReadDir("/sys/devices/system/cpu")
+	cpus, err := os.ReadDir("/sys/devices/system/cpu")
 	if err != nil {
 		return err
 	}
