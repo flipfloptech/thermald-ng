@@ -60,6 +60,14 @@ The service can be configured via command-line flags or environment variables:
 - `pollInterval`: Polling interval (default 5s)
   - CLI: `--poll <duration>`
   - Env: `QCOMTHERMALD_POLL_INTERVAL=<duration>`
+- `minFreq`: Minimum frequency in kHz (default 0, uses detected hardware min)
+  - CLI: `--min-freq <int>`
+  - Env: `QCOMTHERMALD_MIN_FREQ=<int>`
+- `maxFreq`: Maximum frequency in kHz (default 0, uses detected hardware max)
+  - CLI: `--max-freq <int>`
+  - Env: `QCOMTHERMALD_MAX_FREQ=<int>`
+
+Configured frequencies must be within the detected hardware min and max; otherwise, hardware values are used and a warning is logged.
 
 For systemd, set environment variables in the service file or use drop-in files:
 
@@ -73,10 +81,12 @@ Add:
 [Service]
 Environment=QCOMTHERMALD_THRESHOLD_TEMP=75
 Environment=QCOMTHERMALD_BUFFER=3
+Environment=QCOMTHERMALD_MIN_FREQ=100000
+Environment=QCOMTHERMALD_MAX_FREQ=2000000
 ```
 
 Or pass arguments in ExecStart:
 
 ```
-ExecStart=/path/to/qcomthermald --threshold 75 --buffer 3
+ExecStart=/path/to/qcomthermald --threshold 75 --buffer 3 --min-freq 100000 --max-freq 2000000
 ```

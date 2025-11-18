@@ -13,9 +13,11 @@ import (
 )
 
 var (
-	thresholdTemp = 80.0 // °C
-	buffer        = 5.0  // °C hysteresis
-	pollInterval  = 5 * time.Second
+	thresholdTemp     = 80.0 // °C
+	buffer            = 5.0  // °C hysteresis
+	pollInterval      = 5 * time.Second
+	configuredMinFreq = 0 // kHz, 0 means use detected min
+	configuredMaxFreq = 0 // kHz, 0 means use detected max
 )
 
 func init() {
@@ -32,6 +34,16 @@ func init() {
 	if env := os.Getenv("QCOMTHERMALD_POLL_INTERVAL"); env != "" {
 		if val, err := time.ParseDuration(env); err == nil {
 			pollInterval = val
+		}
+	}
+	if env := os.Getenv("QCOMTHERMALD_MIN_FREQ"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil {
+			configuredMinFreq = val
+		}
+	}
+	if env := os.Getenv("QCOMTHERMALD_MAX_FREQ"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil {
+			configuredMaxFreq = val
 		}
 	}
 }
@@ -126,16 +138,48 @@ func setMaxFreq(freq int) error {
 }
 
 func main() {
+	flag.Usage = func() {
+		minFreq, maxFreq, err := getCPUFreqs()
+		if err != nil {
+			fmt.Printf("Failed to get CPU freqs: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Usage of %s:\n", os.Args[0])
+		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f)\n", buffer)
+		fmt.Printf("  -max-freq int\n        Maximum frequency in kHz (default %d, detected max %d kHz)\n", configuredMaxFreq, maxFreq)
+		fmt.Printf("  -min-freq int\n        Minimum frequency in kHz (default %d, detected min %d kHz)\n", configuredMinFreq, minFreq)
+		fmt.Printf("  -poll duration\n        Poll interval (default %s)\n", pollInterval)
+		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f)\n", thresholdTemp)
+	}
+
 	flag.Float64Var(&thresholdTemp, "threshold", thresholdTemp, "Threshold temperature in °C")
 	flag.Float64Var(&buffer, "buffer", buffer, "Hysteresis buffer in °C")
 	flag.DurationVar(&pollInterval, "poll", pollInterval, "Poll interval")
+	flag.IntVar(&configuredMinFreq, "min-freq", configuredMinFreq, "Minimum frequency in kHz (0 to use detected min)")
+	flag.IntVar(&configuredMaxFreq, "max-freq", configuredMaxFreq, "Maximum frequency in kHz (0 to use detected max)")
 	flag.Parse()
 
 	minFreq, maxFreq, err := getCPUFreqs()
 	if err != nil {
 		log.Fatalf("Failed to get CPU freqs: %v", err)
 	}
-	log.Printf("Min freq: %d kHz, Max freq: %d kHz", minFreq, maxFreq)
+
+	effectiveMinFreq := minFreq
+	if configuredMinFreq > 0 && configuredMinFreq >= minFreq && configuredMinFreq <= maxFreq {
+		effectiveMinFreq = configuredMinFreq
+	} else if configuredMinFreq > 0 {
+		log.Printf("Configured min freq %d kHz out of range [%d, %d], using detected min %d kHz", configuredMinFreq, minFreq, maxFreq, minFreq)
+	}
+
+	effectiveMaxFreq := maxFreq
+	if configuredMaxFreq > 0 && configuredMaxFreq >= minFreq && configuredMaxFreq <= maxFreq {
+		effectiveMaxFreq = configuredMaxFreq
+	} else if configuredMaxFreq > 0 {
+		log.Printf("Configured max freq %d kHz out of range [%d, %d], using detected max %d kHz", configuredMaxFreq, minFreq, maxFreq, maxFreq)
+	}
+
+	log.Printf("Hardware min freq: %d kHz, max freq: %d kHz", minFreq, maxFreq)
+	log.Printf("Effective min freq: %d kHz, max freq: %d kHz", effectiveMinFreq, effectiveMaxFreq)
 
 	throttled := false
 	for {
@@ -149,13 +193,13 @@ func main() {
 
 		if !throttled && temp > thresholdTemp+buffer {
 			log.Println("Temperature too high, throttling CPU")
-			if err := setMaxFreq(minFreq); err != nil {
+			if err := setMaxFreq(effectiveMinFreq); err != nil {
 				log.Printf("Failed to throttle: %v", err)
 			}
 			throttled = true
 		} else if throttled && temp < thresholdTemp-buffer {
 			log.Println("Temperature low enough, restoring CPU freq")
-			if err := setMaxFreq(maxFreq); err != nil {
+			if err := setMaxFreq(effectiveMaxFreq); err != nil {
 				log.Printf("Failed to restore: %v", err)
 			}
 			throttled = false
