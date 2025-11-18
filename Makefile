@@ -1,11 +1,11 @@
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
 SYSTEMDDIR = /etc/systemd/system
-CONFIGDIR = /etc/qcomthermald
+CONFIGDIR = /etc/thermald-ng
 CONFIGFILE = config.env
 
-BINARY = qcomthermald
-SERVICE = qcomthermald.service
+BINARY = thermald-ng
+SERVICE = thermald-ng.service
 
 .PHONY: all build install uninstall clean
 

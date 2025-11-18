@@ -20,17 +20,17 @@ var (
 )
 
 func init() {
-	if env := os.Getenv("QCOMTHERMALD_THRESHOLD_TEMP"); env != "" {
+	if env := os.Getenv("THERMALD_NG_THRESHOLD_TEMP"); env != "" {
 		if val, err := strconv.ParseFloat(env, 64); err == nil {
 			thresholdTemp = val
 		}
 	}
-	if env := os.Getenv("QCOMTHERMALD_BUFFER"); env != "" {
+	if env := os.Getenv("THERMALD_NG_BUFFER"); env != "" {
 		if val, err := strconv.ParseFloat(env, 64); err == nil {
 			buffer = val
 		}
 	}
-	if env := os.Getenv("QCOMTHERMALD_POLL_INTERVAL"); env != "" {
+	if env := os.Getenv("THERMALD_NG_POLL_INTERVAL"); env != "" {
 		if val, err := time.ParseDuration(env); err == nil {
 			pollInterval = val
 		}
@@ -160,9 +160,9 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("Usage of %s:\n", os.Args[0])
-		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f, env: QCOMTHERMALD_BUFFER)\n", buffer)
-		fmt.Printf("  -poll duration\n        Poll interval (default %s, env: QCOMTHERMALD_POLL_INTERVAL)\n", pollInterval)
-		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f, env: QCOMTHERMALD_THRESHOLD_TEMP)\n", thresholdTemp)
+		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f, env: THERMALD_NG_BUFFER)\n", buffer)
+		fmt.Printf("  -poll duration\n        Poll interval (default %s, env: THERMALD_NG_POLL_INTERVAL)\n", pollInterval)
+		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f, env: THERMALD_NG_THRESHOLD_TEMP)\n", thresholdTemp)
 		fmt.Printf("Available CPU frequencies: %v kHz\n", availableFreqs)
 	}
 

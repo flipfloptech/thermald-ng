@@ -1,0 +1,14 @@
+[Unit]
+Description=Next-Gen CPU Temperature Monitor and Frequency Throttler
+After=network.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/thermald-ng/config.env
+ExecStart=/usr/local/bin/thermald-ng
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,8 @@
-# Qualcomm CPU Temperature Monitor (qcomthermald)
+# thermald-ng
 
-This is a systemd service that monitors CPU temperature and adjusts the maximum CPU frequency to prevent overheating on Qualcomm processors.
+Next-Gen CPU Temperature Monitor and Frequency Throttler
+
+This is a systemd service that monitors CPU temperature and adjusts the maximum CPU frequency to prevent overheating. It uses the CPU's native frequency table for granular, hardware-compliant throttling.
 
 ## Features
 
@@ -26,20 +28,20 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
    sudo make install
    ```
 
-   This will install the binary to `/usr/local/bin/`, the systemd service to `/etc/systemd/system/`, and the config file to `/etc/qcomthermald/`.
+   This will install the binary to `/usr/local/bin/`, the systemd service to `/etc/systemd/system/`, and the config file to `/etc/thermald-ng/`.
 
 3. Enable and start the service:
 
    ```bash
    sudo systemctl daemon-reload
-   sudo systemctl enable qcomthermald
-   sudo systemctl start qcomthermald
+   sudo systemctl enable thermald-ng
+   sudo systemctl start thermald-ng
    ```
 
 4. Check status:
 
    ```bash
-   sudo systemctl status qcomthermald
+   sudo systemctl status thermald-ng
    ```
 
 ## Uninstallation
@@ -57,22 +59,22 @@ This will remove the binary and service file, and prompt whether to remove the c
 View logs with:
 
 ```bash
-sudo journalctl -u qcomthermald -f
+sudo journalctl -u thermald-ng -f
 ```
 
 ## Configuration
 
-The service can be configured via command-line flags or environment variables. Environment variables can be set in the config file `/etc/qcomthermald/config.env`, which is sourced by the systemd service.
+The service can be configured via command-line flags or environment variables. Environment variables can be set in the config file `/etc/thermald-ng/config.env`, which is sourced by the systemd service.
 
 - `thresholdTemp`: Temperature threshold in °C (default 80.0)
   - CLI: `--threshold <float>`
-  - Env: `QCOMTHERMALD_THRESHOLD_TEMP=<float>`
+  - Env: `THERMALD_NG_THRESHOLD_TEMP=<float>`
 - `buffer`: Hysteresis buffer in °C (default 5.0)
   - CLI: `--buffer <float>`
-  - Env: `QCOMTHERMALD_BUFFER=<float>`
+  - Env: `THERMALD_NG_BUFFER=<float>`
 - `pollInterval`: Polling interval (default 5s)
   - CLI: `--poll <duration>`
-  - Env: `QCOMTHERMALD_POLL_INTERVAL=<duration>`
+  - Env: `THERMALD_NG_POLL_INTERVAL=<duration>`
 
 The throttling adjusts the maximum CPU frequency to the next available frequency step in the CPU's frequency table, using the full range from minimum to maximum available frequencies.
 
@@ -88,12 +90,12 @@ Add:
 
 ```
 [Service]
-Environment=QCOMTHERMALD_THRESHOLD_TEMP=75
-Environment=QCOMTHERMALD_BUFFER=3
+Environment=THERMALD_NG_THRESHOLD_TEMP=75
+Environment=THERMALD_NG_BUFFER=3
 ```
 
 Or pass arguments in ExecStart (edit the service file):
 
 ```
-ExecStart=/usr/local/bin/qcomthermald --threshold 75 --buffer 3
+ExecStart=/usr/local/bin/thermald-ng --threshold 75 --buffer 3
 ```
