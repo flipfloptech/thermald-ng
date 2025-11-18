@@ -159,12 +159,12 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("Usage of %s:\n", os.Args[0])
-		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f)\n", buffer)
-		fmt.Printf("  -max-freq int\n        Maximum frequency in kHz (default %d, detected max %d kHz)\n", configuredMaxFreq, maxFreq)
-		fmt.Printf("  -min-freq int\n        Minimum frequency in kHz (default %d, detected min %d kHz)\n", configuredMinFreq, minFreq)
-		fmt.Printf("  -poll duration\n        Poll interval (default %s)\n", pollInterval)
-		fmt.Printf("  -step-freq int\n        Frequency step in kHz (default %d)\n", configuredStepFreq)
-		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f)\n", thresholdTemp)
+		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f, env: QCOMTHERMALD_BUFFER)\n", buffer)
+		fmt.Printf("  -max-freq int\n        Maximum frequency in kHz (default %d, detected max %d kHz, env: QCOMTHERMALD_MAX_FREQ)\n", configuredMaxFreq, maxFreq)
+		fmt.Printf("  -min-freq int\n        Minimum frequency in kHz (default %d, detected min %d kHz, env: QCOMTHERMALD_MIN_FREQ)\n", configuredMinFreq, minFreq)
+		fmt.Printf("  -poll duration\n        Poll interval (default %s, env: QCOMTHERMALD_POLL_INTERVAL)\n", pollInterval)
+		fmt.Printf("  -step-freq int\n        Frequency step in kHz (default %d, env: QCOMTHERMALD_STEP_FREQ)\n", configuredStepFreq)
+		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f, env: QCOMTHERMALD_THRESHOLD_TEMP)\n", thresholdTemp)
 	}
 
 	flag.Float64Var(&thresholdTemp, "threshold", thresholdTemp, "Threshold temperature in °C")
