@@ -1,0 +1,13 @@
+[Unit]
+Description=Qualcomm CPU Temperature Monitor and Frequency Throttler
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/justin/Source/scripts/qcomthermald/qcomthermald
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
