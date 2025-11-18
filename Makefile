@@ -14,7 +14,7 @@ all: build
 build:
 	go build -o $(BINARY) main.go
 
-install: build
+install:
 	@echo "Installing $(BINARY) to $(BINDIR)..."
 	install -d $(BINDIR)
 	install -m 755 $(BINARY) $(BINDIR)/
