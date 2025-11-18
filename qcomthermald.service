@@ -5,7 +5,8 @@ After=network.target
 [Service]
 Type=simple
 User=root
-ExecStart=/home/justin/Source/scripts/qcomthermald/qcomthermald
+EnvironmentFile=/etc/qcomthermald/config.env
+ExecStart=/usr/local/bin/qcomthermald
 Restart=always
 RestartSec=5
 

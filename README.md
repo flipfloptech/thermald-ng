@@ -17,17 +17,18 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
 1. Build the program:
 
    ```bash
-   cd ./qcomthermald
-   go build -o qcomthermald main.go
+   make build
    ```
 
-2. Copy the service file to systemd:
+2. Install the service (requires root):
 
    ```bash
-   sudo cp qcomthermald.service /etc/systemd/system/
+   sudo make install
    ```
 
-3. Reload systemd and start the service:
+   This will install the binary to `/usr/local/bin/`, the systemd service to `/etc/systemd/system/`, and the config file to `/etc/qcomthermald/`.
+
+3. Enable and start the service:
 
    ```bash
    sudo systemctl daemon-reload
@@ -41,6 +42,16 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
    sudo systemctl status qcomthermald
    ```
 
+## Uninstallation
+
+To uninstall:
+
+```bash
+sudo make uninstall
+```
+
+This will remove the binary and service file, and prompt whether to remove the config file.
+
 ## Logs
 
 View logs with:
@@ -51,7 +62,7 @@ sudo journalctl -u qcomthermald -f
 
 ## Configuration
 
-The service can be configured via command-line flags or environment variables:
+The service can be configured via command-line flags or environment variables. Environment variables can be set in the config file `/etc/qcomthermald/config.env`, which is sourced by the systemd service.
 
 - `thresholdTemp`: Temperature threshold in °C (default 80.0)
   - CLI: `--threshold <float>`
@@ -76,7 +87,7 @@ Configured frequencies must be within the detected hardware min and max; otherwi
 
 The throttling now adjusts the maximum CPU frequency gradually by the step value when temperature is outside the threshold ranges, rather than switching abruptly between min and max. Logs include set vs. actual frequencies for debugging.
 
-For systemd, set environment variables in the service file or use drop-in files:
+For systemd, edit `/etc/qcomthermald/config.env` to set environment variables, or use drop-in files:
 
 ```bash
 sudo systemctl edit qcomthermald
@@ -93,8 +104,8 @@ Environment=QCOMTHERMALD_MAX_FREQ=2000000
 Environment=QCOMTHERMALD_STEP_FREQ=200000
 ```
 
-Or pass arguments in ExecStart:
+Or pass arguments in ExecStart (edit the service file):
 
 ```
-ExecStart=/path/to/qcomthermald --threshold 75 --buffer 3 --min-freq 100000 --max-freq 2000000 --step-freq 200000
+ExecStart=/usr/local/bin/qcomthermald --threshold 75 --buffer 3 --min-freq 100000 --max-freq 2000000 --step-freq 200000
 ```
