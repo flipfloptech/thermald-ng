@@ -31,6 +31,7 @@ in
         THERMALD_NG_POLL_INTERVAL = "5s";
         THERMALD_NG_COOLDOWN = "60s";
         THERMALD_NG_STEPS = "10";
+        THERMALD_NG_LOG_INTERVAL = "5m";
       };
       description = "Environment variables written to /etc/thermald-ng/config.env.";
     };

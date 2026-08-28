@@ -340,6 +340,38 @@ func TestTargetIndex(t *testing.T) {
 	}
 }
 
+func TestTempWindow(t *testing.T) {
+	var w tempWindow
+	if got := w.summary(); got != "" {
+		t.Errorf("empty window summary = %q, want empty", got)
+	}
+
+	w.add(64.0)
+	if got := w.summary(); got != "" {
+		t.Errorf("single-sample summary = %q, want empty", got)
+	}
+
+	w.add(78.9)
+	w.add(62.8)
+	want := ", range 62.8-78.9°C over 3 polls"
+	if got := w.summary(); got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+
+	w.reset()
+	if got := w.summary(); got != "" {
+		t.Errorf("summary after reset = %q, want empty", got)
+	}
+
+	// A flat window adds no information, so the summary stays empty.
+	w.add(64.0)
+	w.add(64.0)
+	w.add(64.0)
+	if got := w.summary(); got != "" {
+		t.Errorf("flat window summary = %q, want empty", got)
+	}
+}
+
 func TestInitialIndex(t *testing.T) {
 	freqs := []int{300000, 900000, 1200000}
 	if got := initialIndex(freqs, 900000, nil); got != 1 {

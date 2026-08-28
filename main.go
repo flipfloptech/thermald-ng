@@ -34,6 +34,7 @@ var (
 	pollInterval  = 5 * time.Second
 	cooldown      = 60 * time.Second // min time between a frequency change and a restore step
 	steps         = 10               // synthesized table size when the driver exports none
+	logInterval   = 5 * time.Minute  // min time between routine temperature log lines
 	dryRun        = false
 )
 
@@ -81,6 +82,13 @@ func loadEnvConfig() {
 			steps = val
 		} else {
 			log.Printf("Ignoring invalid THERMALD_NG_STEPS=%q: %v", env, err)
+		}
+	}
+	if env := os.Getenv("THERMALD_NG_LOG_INTERVAL"); env != "" {
+		if val, err := time.ParseDuration(env); err == nil {
+			logInterval = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_LOG_INTERVAL=%q: %v", env, err)
 		}
 	}
 }
@@ -269,6 +277,37 @@ func average(vals []float64) float64 {
 	return sum / float64(len(vals))
 }
 
+// tempWindow accumulates the temperature range observed between routine log
+// lines so the daemon can log a summary instead of every poll.
+type tempWindow struct {
+	min, max float64
+	samples  int
+}
+
+func (w *tempWindow) add(temp float64) {
+	if w.samples == 0 || temp < w.min {
+		w.min = temp
+	}
+	if w.samples == 0 || temp > w.max {
+		w.max = temp
+	}
+	w.samples++
+}
+
+// summary describes the window's range, e.g. ", range 62.8-78.9°C over 60
+// polls". It is empty for single-sample windows or when the range is too
+// narrow to add information.
+func (w *tempWindow) summary() string {
+	if w.samples < 2 || w.max-w.min < 0.1 {
+		return ""
+	}
+	return fmt.Sprintf(", range %.1f-%.1f°C over %d polls", w.min, w.max, w.samples)
+}
+
+func (w *tempWindow) reset() {
+	*w = tempWindow{}
+}
+
 // setMaxFreq writes freq to scaling_max_freq of every CPU. Partial failures
 // (e.g. offline CPUs) are logged; an error is returned only if no CPU could
 // be updated. In dry-run mode it only logs the intended write.
@@ -363,6 +402,7 @@ func main() {
 	flag.DurationVar(&pollInterval, "poll", pollInterval, "Poll interval (env: THERMALD_NG_POLL_INTERVAL)")
 	flag.DurationVar(&cooldown, "cooldown", cooldown, "Minimum time after a frequency change before stepping back up (env: THERMALD_NG_COOLDOWN)")
 	flag.IntVar(&steps, "steps", steps, "Frequency steps to synthesize when the driver exports no table (env: THERMALD_NG_STEPS)")
+	flag.DurationVar(&logInterval, "log-interval", logInterval, "Minimum time between routine temperature log lines; 0 logs every poll (env: THERMALD_NG_LOG_INTERVAL)")
 	flag.BoolVar(&dryRun, "dry-run", dryRun, "Log intended frequency changes without writing to sysfs")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
@@ -388,6 +428,9 @@ func main() {
 	if steps < 2 {
 		log.Fatalf("Steps must be at least 2, got %d", steps)
 	}
+	if logInterval < 0 {
+		log.Fatalf("Log interval must be non-negative, got %s", logInterval)
+	}
 
 	availableFreqs, source, err := getAvailableFreqs()
 	if err != nil {
@@ -398,7 +441,7 @@ func main() {
 	maxIndex := len(availableFreqs) - 1
 
 	log.Printf("Available frequencies (%s): %v kHz", source, availableFreqs)
-	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s, restore cooldown %s", thresholdTemp, buffer, pollInterval, cooldown)
+	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s, restore cooldown %s, log interval %s", thresholdTemp, buffer, pollInterval, cooldown, logInterval)
 	if dryRun {
 		log.Printf("Dry-run mode: no frequencies will be written")
 	}
@@ -423,6 +466,11 @@ func main() {
 	// restore immediately.
 	var lastChange time.Time
 
+	// Zero value: the first poll always logs, then routine lines are rate
+	// limited to one per logInterval, summarizing the range in between.
+	var lastLog time.Time
+	var window tempWindow
+
 	for {
 		// Something else (power profiles, firmware) may have changed the cap
 		// since the last poll; adopt the new position instead of fighting it.
@@ -438,8 +486,10 @@ func main() {
 		if err != nil {
 			log.Printf("Failed to get CPU temp: %v", err)
 		} else {
+			window.add(temp)
 			canRestore := time.Since(lastChange) >= cooldown
 			extra := ""
+			changed := false
 			if target := targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex, canRestore); target != currentIndex {
 				action := "throttling"
 				if target > currentIndex {
@@ -452,6 +502,7 @@ func main() {
 				} else {
 					currentIndex = target
 					lastChange = time.Now()
+					changed = true
 					actual, err := getCurrentMaxFreq()
 					if err != nil {
 						log.Printf("Failed to read back freq: %v", err)
@@ -463,7 +514,13 @@ func main() {
 				remaining := (cooldown - time.Since(lastChange)).Round(time.Second)
 				extra = fmt.Sprintf(" (restore deferred, cooldown %s remaining)", remaining)
 			}
-			log.Printf("CPU temp: %.1f°C%s", temp, extra)
+			// Frequency changes always log; routine lines at most once per
+			// logInterval, summarizing the temperature range in between.
+			if changed || time.Since(lastLog) >= logInterval || lastLog.IsZero() {
+				log.Printf("CPU temp: %.1f°C%s%s", temp, window.summary(), extra)
+				window.reset()
+				lastLog = time.Now()
+			}
 		}
 
 		select {

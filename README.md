@@ -18,6 +18,7 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
 - Restores the frequency cap that was in place at startup on shutdown (SIGINT/SIGTERM), so a stopped service neither leaves the CPU throttled nor overrides external limits
 - Supports `--dry-run` for testing without root: logs intended frequency changes without writing to sysfs
 - Logs set vs. actual frequencies for debugging
+- Keeps the journal quiet: frequency changes are logged immediately, but routine temperature lines are rate limited (default one per 5 minutes) and report the temperature range observed since the previous line
 
 ## Installation
 
@@ -108,6 +109,9 @@ The service can be configured via command-line flags or environment variables. E
 - `steps`: Number of frequency steps to synthesize when the driver exports no frequency table (default 10)
   - CLI: `--steps <int>`
   - Env: `THERMALD_NG_STEPS=<int>`
+- `logInterval`: Minimum time between routine temperature log lines (default 5m). Each line reports the range observed since the previous one; frequency changes are always logged immediately. Set to `0s` to log every poll.
+  - CLI: `--log-interval <duration>`
+  - Env: `THERMALD_NG_LOG_INTERVAL=<duration>`
 - `--dry-run` (CLI only): log intended frequency changes without writing to sysfs
 
 The throttling adjusts the maximum CPU frequency to the next available frequency step in the CPU's frequency table, using the full range from minimum to maximum available frequencies.
