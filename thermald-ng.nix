@@ -29,6 +29,7 @@ in
         THERMALD_NG_THRESHOLD_TEMP = "85.0";
         THERMALD_NG_BUFFER = "3.0";
         THERMALD_NG_POLL_INTERVAL = "5s";
+        THERMALD_NG_COOLDOWN = "60s";
         THERMALD_NG_STEPS = "10";
       };
       description = "Environment variables written to /etc/thermald-ng/config.env.";

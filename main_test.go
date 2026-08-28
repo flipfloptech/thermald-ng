@@ -316,22 +316,26 @@ func TestTargetIndex(t *testing.T) {
 		max       = 3
 	)
 	cases := []struct {
-		name    string
-		temp    float64
-		current int
-		want    int
+		name       string
+		temp       float64
+		current    int
+		canRestore bool
+		want       int
 	}{
-		{"hot steps down", 90, 2, 1},
-		{"hot clamps at min", 90, 0, 0},
-		{"cool steps up", 70, 1, 2},
-		{"cool clamps at max", 70, 3, 3},
-		{"inside band holds", 82, 2, 2},
-		{"at threshold+buffer holds", 85, 2, 2},
-		{"at threshold-buffer holds", 75, 2, 2},
+		{"hot steps down", 90, 2, true, 1},
+		{"hot clamps at min", 90, 0, true, 0},
+		{"cool steps up", 70, 1, true, 2},
+		{"cool clamps at max", 70, 3, true, 3},
+		{"inside band holds", 82, 2, true, 2},
+		{"at threshold+buffer holds", 85, 2, true, 2},
+		{"at threshold-buffer holds", 75, 2, true, 2},
+		{"cool but cooling off holds", 70, 1, false, 1},
+		{"hot steps down despite cooldown", 90, 2, false, 1},
+		{"inside band holds during cooldown", 82, 2, false, 2},
 	}
 	for _, c := range cases {
-		if got := targetIndex(c.temp, threshold, buf, c.current, min, max); got != c.want {
-			t.Errorf("%s: targetIndex(%.1f, current=%d) = %d, want %d", c.name, c.temp, c.current, got, c.want)
+		if got := targetIndex(c.temp, threshold, buf, c.current, min, max, c.canRestore); got != c.want {
+			t.Errorf("%s: targetIndex(%.1f, current=%d, canRestore=%v) = %d, want %d", c.name, c.temp, c.current, c.canRestore, got, c.want)
 		}
 	}
 }

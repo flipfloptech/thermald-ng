@@ -32,7 +32,8 @@ var (
 	thresholdTemp = 90.0 // °C
 	buffer        = 5.0  // °C hysteresis
 	pollInterval  = 5 * time.Second
-	steps         = 10 // synthesized table size when the driver exports none
+	cooldown      = 60 * time.Second // min time between a frequency change and a restore step
+	steps         = 10               // synthesized table size when the driver exports none
 	dryRun        = false
 )
 
@@ -66,6 +67,13 @@ func loadEnvConfig() {
 			pollInterval = val
 		} else {
 			log.Printf("Ignoring invalid THERMALD_NG_POLL_INTERVAL=%q: %v", env, err)
+		}
+	}
+	if env := os.Getenv("THERMALD_NG_COOLDOWN"); env != "" {
+		if val, err := time.ParseDuration(env); err == nil {
+			cooldown = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_COOLDOWN=%q: %v", env, err)
 		}
 	}
 	if env := os.Getenv("THERMALD_NG_STEPS"); env != "" {
@@ -300,13 +308,14 @@ func setMaxFreq(freq int) error {
 
 // targetIndex returns the frequency-table index to move to for the given
 // temperature: one step down when above threshold+buffer, one step up when
-// below threshold-buffer, unchanged inside the hysteresis band or at the
-// table edges.
-func targetIndex(temp, threshold, buffer float64, current, min, max int) int {
+// below threshold-buffer and canRestore is set, unchanged inside the
+// hysteresis band or at the table edges. Down-steps ignore canRestore so
+// overheating is always acted on immediately.
+func targetIndex(temp, threshold, buffer float64, current, min, max int, canRestore bool) int {
 	switch {
 	case temp > threshold+buffer && current > min:
 		return current - 1
-	case temp < threshold-buffer && current < max:
+	case temp < threshold-buffer && current < max && canRestore:
 		return current + 1
 	}
 	return current
@@ -352,6 +361,7 @@ func main() {
 	flag.Float64Var(&thresholdTemp, "threshold", thresholdTemp, "Threshold temperature in °C (env: THERMALD_NG_THRESHOLD_TEMP)")
 	flag.Float64Var(&buffer, "buffer", buffer, "Hysteresis buffer in °C (env: THERMALD_NG_BUFFER)")
 	flag.DurationVar(&pollInterval, "poll", pollInterval, "Poll interval (env: THERMALD_NG_POLL_INTERVAL)")
+	flag.DurationVar(&cooldown, "cooldown", cooldown, "Minimum time after a frequency change before stepping back up (env: THERMALD_NG_COOLDOWN)")
 	flag.IntVar(&steps, "steps", steps, "Frequency steps to synthesize when the driver exports no table (env: THERMALD_NG_STEPS)")
 	flag.BoolVar(&dryRun, "dry-run", dryRun, "Log intended frequency changes without writing to sysfs")
 	flag.Usage = func() {
@@ -372,6 +382,9 @@ func main() {
 	if buffer < 0 {
 		log.Fatalf("Hysteresis buffer must be non-negative, got %.1f", buffer)
 	}
+	if cooldown < 0 {
+		log.Fatalf("Cooldown must be non-negative, got %s", cooldown)
+	}
 	if steps < 2 {
 		log.Fatalf("Steps must be at least 2, got %d", steps)
 	}
@@ -385,7 +398,7 @@ func main() {
 	maxIndex := len(availableFreqs) - 1
 
 	log.Printf("Available frequencies (%s): %v kHz", source, availableFreqs)
-	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s", thresholdTemp, buffer, pollInterval)
+	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s, restore cooldown %s", thresholdTemp, buffer, pollInterval, cooldown)
 	if dryRun {
 		log.Printf("Dry-run mode: no frequencies will be written")
 	}
@@ -406,6 +419,10 @@ func main() {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	// Zero value: nothing has been throttled yet, so the first poll may
+	// restore immediately.
+	var lastChange time.Time
+
 	for {
 		// Something else (power profiles, firmware) may have changed the cap
 		// since the last poll; adopt the new position instead of fighting it.
@@ -413,6 +430,7 @@ func main() {
 			if idx := nearestIndex(availableFreqs, actual); idx != currentIndex {
 				log.Printf("Max freq changed externally to %d kHz, re-syncing (index %d -> %d)", actual, currentIndex, idx)
 				currentIndex = idx
+				lastChange = time.Now()
 			}
 		}
 
@@ -420,8 +438,9 @@ func main() {
 		if err != nil {
 			log.Printf("Failed to get CPU temp: %v", err)
 		} else {
+			canRestore := time.Since(lastChange) >= cooldown
 			extra := ""
-			if target := targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex); target != currentIndex {
+			if target := targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex, canRestore); target != currentIndex {
 				action := "throttling"
 				if target > currentIndex {
 					action = "restoring"
@@ -432,6 +451,7 @@ func main() {
 					log.Printf("Failed to set freq: %v", err)
 				} else {
 					currentIndex = target
+					lastChange = time.Now()
 					actual, err := getCurrentMaxFreq()
 					if err != nil {
 						log.Printf("Failed to read back freq: %v", err)
@@ -439,6 +459,9 @@ func main() {
 					}
 					extra = fmt.Sprintf(" (%s: %d -> %d kHz, actual %d kHz)", action, oldFreq, newFreq, actual)
 				}
+			} else if !canRestore && targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex, true) != currentIndex {
+				remaining := (cooldown - time.Since(lastChange)).Round(time.Second)
+				extra = fmt.Sprintf(" (restore deferred, cooldown %s remaining)", remaining)
 			}
 			log.Printf("CPU temp: %.1f°C%s", temp, extra)
 		}

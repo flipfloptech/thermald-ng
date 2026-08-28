@@ -9,6 +9,7 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
 - Monitors CPU temperature against a configurable threshold with hysteresis
 - Gradually adjusts maximum CPU frequency to the next available step in the frequency table when temperature exceeds threshold + buffer (throttling down)
 - Gradually restores frequency to the next higher step when temperature drops below threshold - buffer (throttling up)
+- Damps oscillation with a restore cooldown: after any frequency change the cap may only step back up once the cooldown has elapsed, so throttling reacts immediately but recovery is gradual instead of springing back and re-heating
 - Uses the driver's frequency table when available (ARM/Qualcomm, `acpi-cpufreq`); otherwise synthesizes evenly spaced steps between the hardware min/max frequencies (`amd-pstate`, `intel_pstate`)
 - Polls at configurable intervals
 - Averages all CPU thermal zones for accurate temperature reading, falling back to CPU hwmon sensors (`k10temp`, `coretemp`, ...) on systems whose thermal zones are all generic `acpitz`
@@ -101,6 +102,9 @@ The service can be configured via command-line flags or environment variables. E
 - `pollInterval`: Polling interval (default 5s)
   - CLI: `--poll <duration>`
   - Env: `THERMALD_NG_POLL_INTERVAL=<duration>`
+- `cooldown`: Minimum time after a frequency change (in either direction, or an external change) before the cap may step back up (default 60s). Throttling down is never delayed. Set to `0s` to disable and rely on hysteresis alone.
+  - CLI: `--cooldown <duration>`
+  - Env: `THERMALD_NG_COOLDOWN=<duration>`
 - `steps`: Number of frequency steps to synthesize when the driver exports no frequency table (default 10)
   - CLI: `--steps <int>`
   - Env: `THERMALD_NG_STEPS=<int>`
