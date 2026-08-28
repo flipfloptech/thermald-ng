@@ -1,37 +1,78 @@
+// thermald-ng monitors CPU temperature and steps the maximum CPU frequency
+// up or down through the hardware's frequency table to prevent overheating.
+// When the cpufreq driver exports no discrete table (amd-pstate, intel_pstate),
+// a table is synthesized between the hardware min and max frequencies.
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
-
-	"flag"
 )
 
+// Sysfs roots. Package-level so tests can point them at a fake tree.
 var (
-	thresholdTemp = 80.0 // °C
+	cpuBase     = "/sys/devices/system/cpu"
+	thermalBase = "/sys/class/thermal"
+	hwmonBase   = "/sys/class/hwmon"
+)
+
+// Configuration defaults, overridable via environment variables and CLI flags
+// (flags take precedence).
+var (
+	thresholdTemp = 90.0 // °C
 	buffer        = 5.0  // °C hysteresis
 	pollInterval  = 5 * time.Second
+	steps         = 10 // synthesized table size when the driver exports none
+	dryRun        = false
 )
 
-func init() {
+// hwmon device names that report CPU temperature, used when no thermal zone
+// has a "cpu" type (typical on x86 desktops/laptops).
+var cpuHwmonNames = map[string]bool{
+	"k10temp":     true, // AMD
+	"zenpower":    true, // AMD (out-of-tree)
+	"coretemp":    true, // Intel
+	"cpu_thermal": true, // various ARM SoCs
+	"soc_thermal": true,
+}
+
+func loadEnvConfig() {
 	if env := os.Getenv("THERMALD_NG_THRESHOLD_TEMP"); env != "" {
 		if val, err := strconv.ParseFloat(env, 64); err == nil {
 			thresholdTemp = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_THRESHOLD_TEMP=%q: %v", env, err)
 		}
 	}
 	if env := os.Getenv("THERMALD_NG_BUFFER"); env != "" {
 		if val, err := strconv.ParseFloat(env, 64); err == nil {
 			buffer = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_BUFFER=%q: %v", env, err)
 		}
 	}
 	if env := os.Getenv("THERMALD_NG_POLL_INTERVAL"); env != "" {
 		if val, err := time.ParseDuration(env); err == nil {
 			pollInterval = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_POLL_INTERVAL=%q: %v", env, err)
+		}
+	}
+	if env := os.Getenv("THERMALD_NG_STEPS"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil {
+			steps = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_STEPS=%q: %v", env, err)
 		}
 	}
 }
@@ -48,109 +89,294 @@ func writeFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0644)
 }
 
-func getAvailableFreqs() ([]int, error) {
-	str, err := readFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies")
-	if err != nil {
-		return nil, err
+// isCPUDir reports whether name is a per-CPU sysfs directory such as "cpu0",
+// excluding siblings like "cpufreq", "cpuidle", and "hotplug".
+func isCPUDir(name string) bool {
+	suffix, ok := strings.CutPrefix(name, "cpu")
+	if !ok || suffix == "" {
+		return false
 	}
-	parts := strings.Fields(str)
-	freqs := make([]int, len(parts))
-	for i, p := range parts {
-		freqs[i], err = strconv.Atoi(p)
-		if err != nil {
-			return nil, err
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return false
 		}
 	}
-	// Sort ascending
-	sort.Ints(freqs)
-	return freqs, nil
+	return true
+}
+
+// synthesizeTable returns n evenly spaced frequencies from min to max
+// inclusive, for drivers that accept arbitrary scaling_max_freq values.
+func synthesizeTable(min, max, n int) []int {
+	freqs := make([]int, n)
+	span := max - min
+	for i := 0; i < n; i++ {
+		freqs[i] = min + span*i/(n-1)
+	}
+	return freqs
+}
+
+// getAvailableFreqs returns the sorted frequency table and a description of
+// its source: the driver's scaling_available_frequencies when present,
+// otherwise a table synthesized between cpuinfo_min_freq and cpuinfo_max_freq.
+func getAvailableFreqs() ([]int, string, error) {
+	cpufreq := filepath.Join(cpuBase, "cpu0", "cpufreq")
+	str, err := readFile(filepath.Join(cpufreq, "scaling_available_frequencies"))
+	if err == nil {
+		parts := strings.Fields(str)
+		if len(parts) == 0 {
+			return nil, "", fmt.Errorf("empty frequency table in %s", cpufreq)
+		}
+		freqs := make([]int, len(parts))
+		for i, p := range parts {
+			freqs[i], err = strconv.Atoi(p)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		sort.Ints(freqs)
+		return freqs, "driver table", nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, "", err
+	}
+
+	// No table exported (amd-pstate, intel_pstate): synthesize one.
+	minStr, err := readFile(filepath.Join(cpufreq, "cpuinfo_min_freq"))
+	if err != nil {
+		return nil, "", fmt.Errorf("driver exports no frequency table and cpuinfo_min_freq is unreadable: %w", err)
+	}
+	maxStr, err := readFile(filepath.Join(cpufreq, "cpuinfo_max_freq"))
+	if err != nil {
+		return nil, "", fmt.Errorf("driver exports no frequency table and cpuinfo_max_freq is unreadable: %w", err)
+	}
+	minF, err := strconv.Atoi(minStr)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid cpuinfo_min_freq: %w", err)
+	}
+	maxF, err := strconv.Atoi(maxStr)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid cpuinfo_max_freq: %w", err)
+	}
+	if maxF <= minF {
+		return nil, "", fmt.Errorf("invalid frequency range %d-%d kHz", minF, maxF)
+	}
+	source := fmt.Sprintf("synthesized %d steps from %d-%d kHz range", steps, minF, maxF)
+	return synthesizeTable(minF, maxF, steps), source, nil
 }
 
 func getCurrentMaxFreq() (int, error) {
-	str, err := readFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")
+	str, err := readFile(filepath.Join(cpuBase, "cpu0", "cpufreq", "scaling_max_freq"))
 	if err != nil {
 		return 0, err
 	}
 	return strconv.Atoi(str)
 }
 
+// getCPUTemp averages CPU temperatures from thermal zones whose type mentions
+// "cpu", falling back to known CPU hwmon sensors (k10temp, coretemp, ...)
+// when no such zone exists.
 func getCPUTemp() (float64, error) {
-	thermalDir := "/sys/class/thermal"
-	entries, err := os.ReadDir(thermalDir)
+	temp, zoneErr := zoneCPUTemp()
+	if zoneErr == nil {
+		return temp, nil
+	}
+	temp, hwmonErr := hwmonCPUTemp()
+	if hwmonErr == nil {
+		return temp, nil
+	}
+	return 0, fmt.Errorf("thermal zones: %v; hwmon: %v", zoneErr, hwmonErr)
+}
+
+func zoneCPUTemp() (float64, error) {
+	entries, err := os.ReadDir(thermalBase)
 	if err != nil {
 		return 0, err
 	}
 
 	var temps []float64
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "thermal_zone") {
-			typePath := fmt.Sprintf("%s/%s/type", thermalDir, entry.Name())
-			typeStr, err := readFile(typePath)
+		if !strings.HasPrefix(entry.Name(), "thermal_zone") {
+			continue
+		}
+		zone := filepath.Join(thermalBase, entry.Name())
+		typeStr, err := readFile(filepath.Join(zone, "type"))
+		if err != nil || !strings.Contains(strings.ToLower(typeStr), "cpu") {
+			continue
+		}
+		tempStr, err := readFile(filepath.Join(zone, "temp"))
+		if err != nil {
+			continue
+		}
+		tempMilli, err := strconv.Atoi(tempStr)
+		if err != nil {
+			continue
+		}
+		temps = append(temps, float64(tempMilli)/1000.0)
+	}
+
+	if len(temps) == 0 {
+		return 0, fmt.Errorf("no CPU thermal zones found in %s", thermalBase)
+	}
+	return average(temps), nil
+}
+
+func hwmonCPUTemp() (float64, error) {
+	entries, err := os.ReadDir(hwmonBase)
+	if err != nil {
+		return 0, err
+	}
+
+	var temps []float64
+	for _, entry := range entries {
+		dir := filepath.Join(hwmonBase, entry.Name())
+		name, err := readFile(filepath.Join(dir, "name"))
+		if err != nil || !cpuHwmonNames[name] {
+			continue
+		}
+		inputs, _ := filepath.Glob(filepath.Join(dir, "temp*_input"))
+		for _, input := range inputs {
+			str, err := readFile(input)
 			if err != nil {
 				continue
 			}
-			if strings.Contains(typeStr, "cpu") {
-				tempPath := fmt.Sprintf("%s/%s/temp", thermalDir, entry.Name())
-				tempStr, err := readFile(tempPath)
-				if err != nil {
-					continue
-				}
-				tempMilli, err := strconv.Atoi(tempStr)
-				if err != nil {
-					continue
-				}
-				temps = append(temps, float64(tempMilli)/1000.0)
+			milli, err := strconv.Atoi(str)
+			if err != nil {
+				continue
 			}
+			temps = append(temps, float64(milli)/1000.0)
 		}
 	}
 
 	if len(temps) == 0 {
-		return 0, fmt.Errorf("no CPU thermal zones found")
+		return 0, fmt.Errorf("no CPU hwmon sensors found in %s", hwmonBase)
 	}
-
-	sum := 0.0
-	for _, t := range temps {
-		sum += t
-	}
-	return sum / float64(len(temps)), nil
+	return average(temps), nil
 }
 
+func average(vals []float64) float64 {
+	sum := 0.0
+	for _, v := range vals {
+		sum += v
+	}
+	return sum / float64(len(vals))
+}
+
+// setMaxFreq writes freq to scaling_max_freq of every CPU. Partial failures
+// (e.g. offline CPUs) are logged; an error is returned only if no CPU could
+// be updated. In dry-run mode it only logs the intended write.
 func setMaxFreq(freq int) error {
-	cpus, err := os.ReadDir("/sys/devices/system/cpu")
+	if dryRun {
+		log.Printf("dry-run: would set scaling_max_freq to %d kHz on all CPUs", freq)
+		return nil
+	}
+	entries, err := os.ReadDir(cpuBase)
 	if err != nil {
 		return err
 	}
-	for _, cpu := range cpus {
-		if strings.HasPrefix(cpu.Name(), "cpu") && cpu.Name() != "cpufreq" && cpu.Name() != "cpuidle" {
-			path := fmt.Sprintf("/sys/devices/system/cpu/%s/cpufreq/scaling_max_freq", cpu.Name())
-			if err := writeFile(path, strconv.Itoa(freq)); err != nil {
-				log.Printf("Failed to set max freq for %s: %v", cpu.Name(), err)
-			}
+	var errs []error
+	updated := 0
+	for _, entry := range entries {
+		if !isCPUDir(entry.Name()) {
+			continue
 		}
+		path := filepath.Join(cpuBase, entry.Name(), "cpufreq", "scaling_max_freq")
+		if err := writeFile(path, strconv.Itoa(freq)); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", entry.Name(), err))
+			continue
+		}
+		updated++
+	}
+	if updated == 0 {
+		if len(errs) == 0 {
+			return fmt.Errorf("no CPU directories found in %s", cpuBase)
+		}
+		return errors.Join(errs...)
+	}
+	for _, e := range errs {
+		log.Printf("setMaxFreq: %v", e)
 	}
 	return nil
 }
 
-func main() {
-	flag.Usage = func() {
-		availableFreqs, err := getAvailableFreqs()
-		if err != nil {
-			fmt.Printf("Failed to get available frequencies: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Usage of %s:\n", os.Args[0])
-		fmt.Printf("  -buffer float\n        Hysteresis buffer in °C (default %.1f, env: THERMALD_NG_BUFFER)\n", buffer)
-		fmt.Printf("  -poll duration\n        Poll interval (default %s, env: THERMALD_NG_POLL_INTERVAL)\n", pollInterval)
-		fmt.Printf("  -threshold float\n        Threshold temperature in °C (default %.1f, env: THERMALD_NG_THRESHOLD_TEMP)\n", thresholdTemp)
-		fmt.Printf("Available CPU frequencies: %v kHz\n", availableFreqs)
+// targetIndex returns the frequency-table index to move to for the given
+// temperature: one step down when above threshold+buffer, one step up when
+// below threshold-buffer, unchanged inside the hysteresis band or at the
+// table edges.
+func targetIndex(temp, threshold, buffer float64, current, min, max int) int {
+	switch {
+	case temp > threshold+buffer && current > min:
+		return current - 1
+	case temp < threshold-buffer && current < max:
+		return current + 1
 	}
+	return current
+}
 
-	flag.Float64Var(&thresholdTemp, "threshold", thresholdTemp, "Threshold temperature in °C")
-	flag.Float64Var(&buffer, "buffer", buffer, "Hysteresis buffer in °C")
-	flag.DurationVar(&pollInterval, "poll", pollInterval, "Poll interval")
+// nearestIndex returns the index of the table entry closest to freq.
+func nearestIndex(freqs []int, freq int) int {
+	best := 0
+	for i, f := range freqs {
+		if abs(f-freq) < abs(freqs[best]-freq) {
+			best = i
+		}
+	}
+	return best
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// initialIndex maps the current max frequency to the nearest table position,
+// falling back to the highest entry when it cannot be read.
+func initialIndex(freqs []int, currentMax int, readErr error) int {
+	if readErr != nil {
+		log.Printf("Failed to read current max freq, starting at table max: %v", readErr)
+		return len(freqs) - 1
+	}
+	i := nearestIndex(freqs, currentMax)
+	if freqs[i] == currentMax {
+		log.Printf("Starting with current max freq: %d kHz (index %d)", currentMax, i)
+	} else {
+		log.Printf("Current max freq %d kHz not in table, adopting nearest step %d kHz (index %d)", currentMax, freqs[i], i)
+	}
+	return i
+}
+
+func main() {
+	loadEnvConfig()
+
+	flag.Float64Var(&thresholdTemp, "threshold", thresholdTemp, "Threshold temperature in °C (env: THERMALD_NG_THRESHOLD_TEMP)")
+	flag.Float64Var(&buffer, "buffer", buffer, "Hysteresis buffer in °C (env: THERMALD_NG_BUFFER)")
+	flag.DurationVar(&pollInterval, "poll", pollInterval, "Poll interval (env: THERMALD_NG_POLL_INTERVAL)")
+	flag.IntVar(&steps, "steps", steps, "Frequency steps to synthesize when the driver exports no table (env: THERMALD_NG_STEPS)")
+	flag.BoolVar(&dryRun, "dry-run", dryRun, "Log intended frequency changes without writing to sysfs")
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		fmt.Fprintf(out, "Usage of %s:\n", os.Args[0])
+		flag.PrintDefaults()
+		if freqs, source, err := getAvailableFreqs(); err == nil {
+			fmt.Fprintf(out, "Available CPU frequencies (%s): %v kHz\n", source, freqs)
+		} else {
+			fmt.Fprintf(out, "Available CPU frequencies: unavailable (%v)\n", err)
+		}
+	}
 	flag.Parse()
 
-	availableFreqs, err := getAvailableFreqs()
+	if pollInterval <= 0 {
+		log.Fatalf("Poll interval must be positive, got %s", pollInterval)
+	}
+	if buffer < 0 {
+		log.Fatalf("Hysteresis buffer must be non-negative, got %.1f", buffer)
+	}
+	if steps < 2 {
+		log.Fatalf("Steps must be at least 2, got %d", steps)
+	}
+
+	availableFreqs, source, err := getAvailableFreqs()
 	if err != nil {
 		log.Fatalf("Failed to get available frequencies: %v", err)
 	}
@@ -158,74 +384,73 @@ func main() {
 	minIndex := 0
 	maxIndex := len(availableFreqs) - 1
 
-	log.Printf("Available frequencies: %v", availableFreqs)
-	log.Printf("Using full frequency range: %d to %d kHz", availableFreqs[minIndex], availableFreqs[maxIndex])
+	log.Printf("Available frequencies (%s): %v kHz", source, availableFreqs)
+	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s", thresholdTemp, buffer, pollInterval)
+	if dryRun {
+		log.Printf("Dry-run mode: no frequencies will be written")
+	}
 
-	// Get current max freq to set initial index
-	currentMax, err := getCurrentMaxFreq()
-	currentIndex := maxIndex
-	if err != nil {
-		log.Printf("Failed to get current max freq, starting at max: %v", err)
-	} else {
-		currentIndex = -1
-		for i, f := range availableFreqs {
-			if f == currentMax {
-				currentIndex = i
-				break
+	currentMax, readErr := getCurrentMaxFreq()
+	currentIndex := initialIndex(availableFreqs, currentMax, readErr)
+
+	// On shutdown, restore the cap that was in place at startup so an
+	// external limit (firmware, power profile daemon) is not overridden.
+	restoreFreq := availableFreqs[maxIndex]
+	if readErr == nil {
+		restoreFreq = currentMax
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		// Something else (power profiles, firmware) may have changed the cap
+		// since the last poll; adopt the new position instead of fighting it.
+		if actual, err := getCurrentMaxFreq(); err == nil {
+			if idx := nearestIndex(availableFreqs, actual); idx != currentIndex {
+				log.Printf("Max freq changed externally to %d kHz, re-syncing (index %d -> %d)", actual, currentIndex, idx)
+				currentIndex = idx
 			}
 		}
-		if currentIndex == -1 {
-			log.Printf("Current max freq %d kHz not in available list, starting at max", currentMax)
-			currentIndex = maxIndex
-		} else {
-			log.Printf("Starting with current max freq: %d kHz (index %d)", currentMax, currentIndex)
-		}
-	}
-	for {
+
 		temp, err := getCPUTemp()
 		if err != nil {
 			log.Printf("Failed to get CPU temp: %v", err)
-			time.Sleep(pollInterval)
-			continue
-		}
-
-		extra := ""
-		if temp > thresholdTemp+buffer {
-			if currentIndex > minIndex {
+		} else {
+			extra := ""
+			if target := targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex); target != currentIndex {
+				action := "throttling"
+				if target > currentIndex {
+					action = "restoring"
+				}
 				oldFreq := availableFreqs[currentIndex]
-				currentIndex--
-				newFreq := availableFreqs[currentIndex]
+				newFreq := availableFreqs[target]
 				if err := setMaxFreq(newFreq); err != nil {
 					log.Printf("Failed to set freq: %v", err)
 				} else {
+					currentIndex = target
 					actual, err := getCurrentMaxFreq()
 					if err != nil {
 						log.Printf("Failed to read back freq: %v", err)
 						actual = newFreq
 					}
-					extra = fmt.Sprintf(" (throttling: %d -> %d kHz, actual %d kHz)", oldFreq, newFreq, actual)
+					extra = fmt.Sprintf(" (%s: %d -> %d kHz, actual %d kHz)", action, oldFreq, newFreq, actual)
 				}
 			}
-		} else if temp < thresholdTemp-buffer {
-			if currentIndex < maxIndex {
-				oldFreq := availableFreqs[currentIndex]
-				currentIndex++
-				newFreq := availableFreqs[currentIndex]
-				if err := setMaxFreq(newFreq); err != nil {
-					log.Printf("Failed to set freq: %v", err)
-				} else {
-					actual, err := getCurrentMaxFreq()
-					if err != nil {
-						log.Printf("Failed to read back freq: %v", err)
-						actual = newFreq
-					}
-					extra = fmt.Sprintf(" (restoring: %d -> %d kHz, actual %d kHz)", oldFreq, newFreq, actual)
-				}
-			}
+			log.Printf("CPU temp: %.1f°C%s", temp, extra)
 		}
 
-		log.Printf("CPU temp: %.1f°C%s", temp, extra)
-
-		time.Sleep(pollInterval)
+		select {
+		case sig := <-sigCh:
+			log.Printf("Received %s, restoring max frequency to %d kHz (value at startup)", sig, restoreFreq)
+			if err := setMaxFreq(restoreFreq); err != nil {
+				log.Printf("Failed to restore max freq: %v", err)
+			}
+			return
+		case <-ticker.C:
+		}
 	}
 }

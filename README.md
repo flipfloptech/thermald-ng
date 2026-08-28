@@ -9,17 +9,22 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
 - Monitors CPU temperature against a configurable threshold with hysteresis
 - Gradually adjusts maximum CPU frequency to the next available step in the frequency table when temperature exceeds threshold + buffer (throttling down)
 - Gradually restores frequency to the next higher step when temperature drops below threshold - buffer (throttling up)
+- Uses the driver's frequency table when available (ARM/Qualcomm, `acpi-cpufreq`); otherwise synthesizes evenly spaced steps between the hardware min/max frequencies (`amd-pstate`, `intel_pstate`)
 - Polls at configurable intervals
-- Averages all CPU thermal zones for accurate temperature reading
+- Averages all CPU thermal zones for accurate temperature reading, falling back to CPU hwmon sensors (`k10temp`, `coretemp`, ...) on systems whose thermal zones are all generic `acpitz`
+- Coexists with other frequency managers (power profile daemons, firmware): external changes to the frequency cap are detected each poll and adopted rather than overwritten
 - Configurable via CLI flags or environment variables
+- Restores the frequency cap that was in place at startup on shutdown (SIGINT/SIGTERM), so a stopped service neither leaves the CPU throttled nor overrides external limits
+- Supports `--dry-run` for testing without root: logs intended frequency changes without writing to sysfs
 - Logs set vs. actual frequencies for debugging
 
 ## Installation
 
-1. Build the program:
+1. Build the program (and optionally run the tests):
 
    ```bash
    make build
+   make test
    ```
 
 2. Install the service (requires root):
@@ -44,6 +49,27 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
    sudo systemctl status thermald-ng
    ```
 
+## NixOS
+
+The repo is a flake exposing a package and a NixOS module. Add it as an input and enable the service:
+
+```nix
+{
+  inputs.thermald-ng.url = "github:flipfloptech/thermald-ng";
+
+  # In a NixOS module (with `inputs` passed via specialArgs):
+  imports = [ inputs.thermald-ng.nixosModules.default ];
+
+  services.thermald-ng = {
+    enable = true;
+    # autoStart = false;      # install the unit without starting it at boot
+    # settings = {            # written to /etc/thermald-ng/config.env
+    #   THERMALD_NG_THRESHOLD_TEMP = "85.0";
+    # };
+  };
+}
+```
+
 ## Uninstallation
 
 To uninstall:
@@ -66,7 +92,7 @@ sudo journalctl -u thermald-ng -f
 
 The service can be configured via command-line flags or environment variables. Environment variables can be set in the config file `/etc/thermald-ng/config.env`, which is sourced by the systemd service.
 
-- `thresholdTemp`: Temperature threshold in °C (default 80.0)
+- `thresholdTemp`: Temperature threshold in °C (default 90.0)
   - CLI: `--threshold <float>`
   - Env: `THERMALD_NG_THRESHOLD_TEMP=<float>`
 - `buffer`: Hysteresis buffer in °C (default 5.0)
@@ -75,15 +101,19 @@ The service can be configured via command-line flags or environment variables. E
 - `pollInterval`: Polling interval (default 5s)
   - CLI: `--poll <duration>`
   - Env: `THERMALD_NG_POLL_INTERVAL=<duration>`
+- `steps`: Number of frequency steps to synthesize when the driver exports no frequency table (default 10)
+  - CLI: `--steps <int>`
+  - Env: `THERMALD_NG_STEPS=<int>`
+- `--dry-run` (CLI only): log intended frequency changes without writing to sysfs
 
 The throttling adjusts the maximum CPU frequency to the next available frequency step in the CPU's frequency table, using the full range from minimum to maximum available frequencies.
 
 Logs include set vs. actual frequencies for debugging.
 
-For systemd, edit `/etc/qcomthermald/config.env` to set environment variables, or use drop-in files:
+For systemd, edit `/etc/thermald-ng/config.env` to set environment variables, or use drop-in files:
 
 ```bash
-sudo systemctl edit qcomthermald
+sudo systemctl edit thermald-ng
 ```
 
 Add:

@@ -1,14 +1,22 @@
 [Unit]
 Description=Next-Gen CPU Temperature Monitor and Frequency Throttler
-After=network.target
 
 [Service]
 Type=simple
 User=root
-EnvironmentFile=/etc/thermald-ng/config.env
+# Optional config file; the service starts without it.
+EnvironmentFile=-/etc/thermald-ng/config.env
 ExecStart=/usr/local/bin/thermald-ng
 Restart=always
 RestartSec=5
+
+# Hardening. /sys must stay writable, so ProtectKernelTunables is off.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target

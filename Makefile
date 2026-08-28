@@ -7,12 +7,16 @@ CONFIGFILE = config.env
 BINARY = thermald-ng
 SERVICE = thermald-ng.service
 
-.PHONY: all build install uninstall clean
+.PHONY: all build test install uninstall clean
 
 all: build
 
 build:
-	go build -o $(BINARY) main.go
+	go build -o $(BINARY) .
+
+test:
+	go vet ./...
+	go test ./...
 
 install:
 	@echo "Installing $(BINARY) to $(BINDIR)..."
