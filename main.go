@@ -35,6 +35,7 @@ var (
 	cooldown      = 60 * time.Second // min time between a frequency change and a restore step
 	steps         = 10               // synthesized table size when the driver exports none
 	logInterval   = 5 * time.Minute  // min time between routine temperature log lines
+	minFreq       = 0                // kHz throttle floor; 0 selects half the table max
 	dryRun        = false
 )
 
@@ -89,6 +90,13 @@ func loadEnvConfig() {
 			logInterval = val
 		} else {
 			log.Printf("Ignoring invalid THERMALD_NG_LOG_INTERVAL=%q: %v", env, err)
+		}
+	}
+	if env := os.Getenv("THERMALD_NG_MIN_FREQ"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil {
+			minFreq = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_MIN_FREQ=%q: %v", env, err)
 		}
 	}
 }
@@ -360,6 +368,19 @@ func targetIndex(temp, threshold, buffer float64, current, min, max int, canRest
 	return current
 }
 
+// minIndexFor returns the index of the lowest table entry the throttler may
+// set: the smallest frequency >= floor. When the floor exceeds the whole
+// table it clamps to the last entry (the caller rejects that as leaving no
+// throttle headroom).
+func minIndexFor(freqs []int, floor int) int {
+	for i, f := range freqs {
+		if f >= floor {
+			return i
+		}
+	}
+	return len(freqs) - 1
+}
+
 // nearestIndex returns the index of the table entry closest to freq.
 func nearestIndex(freqs []int, freq int) int {
 	best := 0
@@ -403,6 +424,7 @@ func main() {
 	flag.DurationVar(&cooldown, "cooldown", cooldown, "Minimum time after a frequency change before stepping back up (env: THERMALD_NG_COOLDOWN)")
 	flag.IntVar(&steps, "steps", steps, "Frequency steps to synthesize when the driver exports no table (env: THERMALD_NG_STEPS)")
 	flag.DurationVar(&logInterval, "log-interval", logInterval, "Minimum time between routine temperature log lines; 0 logs every poll (env: THERMALD_NG_LOG_INTERVAL)")
+	flag.IntVar(&minFreq, "min-freq", minFreq, "Lowest frequency in kHz the throttler may set; 0 selects half the table max (env: THERMALD_NG_MIN_FREQ)")
 	flag.BoolVar(&dryRun, "dry-run", dryRun, "Log intended frequency changes without writing to sysfs")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
@@ -431,16 +453,30 @@ func main() {
 	if logInterval < 0 {
 		log.Fatalf("Log interval must be non-negative, got %s", logInterval)
 	}
+	if minFreq < 0 {
+		log.Fatalf("Min freq must be non-negative, got %d", minFreq)
+	}
 
 	availableFreqs, source, err := getAvailableFreqs()
 	if err != nil {
 		log.Fatalf("Failed to get available frequencies: %v", err)
 	}
 
-	minIndex := 0
 	maxIndex := len(availableFreqs) - 1
 
+	// Never throttle below the floor: capping every core at the table's
+	// lowest frequencies can make the system unresponsive.
+	floor := minFreq
+	if floor == 0 {
+		floor = availableFreqs[maxIndex] / 2
+	}
+	minIndex := minIndexFor(availableFreqs, floor)
+	if minIndex >= maxIndex {
+		log.Fatalf("Min freq %d kHz leaves no throttle step below table max %d kHz", floor, availableFreqs[maxIndex])
+	}
+
 	log.Printf("Available frequencies (%s): %v kHz", source, availableFreqs)
+	log.Printf("Throttle range %d-%d kHz (floor %d kHz, %d of %d steps usable)", availableFreqs[minIndex], availableFreqs[maxIndex], floor, maxIndex-minIndex+1, len(availableFreqs))
 	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s, restore cooldown %s, log interval %s", thresholdTemp, buffer, pollInterval, cooldown, logInterval)
 	if dryRun {
 		log.Printf("Dry-run mode: no frequencies will be written")
@@ -449,12 +485,9 @@ func main() {
 	currentMax, readErr := getCurrentMaxFreq()
 	currentIndex := initialIndex(availableFreqs, currentMax, readErr)
 
-	// On shutdown, restore the cap that was in place at startup so an
-	// external limit (firmware, power profile daemon) is not overridden.
+	// On shutdown the cap is restored to the table max so a stopped service
+	// never leaves the CPU throttled.
 	restoreFreq := availableFreqs[maxIndex]
-	if readErr == nil {
-		restoreFreq = currentMax
-	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -525,7 +558,7 @@ func main() {
 
 		select {
 		case sig := <-sigCh:
-			log.Printf("Received %s, restoring max frequency to %d kHz (value at startup)", sig, restoreFreq)
+			log.Printf("Received %s, restoring max frequency to %d kHz (table max)", sig, restoreFreq)
 			if err := setMaxFreq(restoreFreq); err != nil {
 				log.Printf("Failed to restore max freq: %v", err)
 			}

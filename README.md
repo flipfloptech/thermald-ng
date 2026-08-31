@@ -15,7 +15,8 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
 - Averages all CPU thermal zones for accurate temperature reading, falling back to CPU hwmon sensors (`k10temp`, `coretemp`, ...) on systems whose thermal zones are all generic `acpitz`
 - Coexists with other frequency managers (power profile daemons, firmware): external changes to the frequency cap are detected each poll and adopted rather than overwritten
 - Configurable via CLI flags or environment variables
-- Restores the frequency cap that was in place at startup on shutdown (SIGINT/SIGTERM), so a stopped service neither leaves the CPU throttled nor overrides external limits
+- Never throttles below a configurable floor (default: half the maximum frequency), because capping every core at the table's lowest frequencies can make the system unresponsive
+- Restores the maximum frequency on shutdown (SIGINT/SIGTERM), so a stopped service never leaves the CPU throttled
 - Supports `--dry-run` for testing without root: logs intended frequency changes without writing to sysfs
 - Logs set vs. actual frequencies for debugging
 - Keeps the journal quiet: frequency changes are logged immediately, but routine temperature lines are rate limited (default one per 5 minutes) and report the temperature range observed since the previous line
@@ -112,6 +113,9 @@ The service can be configured via command-line flags or environment variables. E
 - `logInterval`: Minimum time between routine temperature log lines (default 5m). Each line reports the range observed since the previous one; frequency changes are always logged immediately. Set to `0s` to log every poll.
   - CLI: `--log-interval <duration>`
   - Env: `THERMALD_NG_LOG_INTERVAL=<duration>`
+- `minFreq`: Lowest frequency in kHz the throttler may set (default 0 = half the table max). Throttling stops at the lowest table entry at or above this floor.
+  - CLI: `--min-freq <int>`
+  - Env: `THERMALD_NG_MIN_FREQ=<int>`
 - `--dry-run` (CLI only): log intended frequency changes without writing to sysfs
 
 The throttling adjusts the maximum CPU frequency to the next available frequency step in the CPU's frequency table, using the full range from minimum to maximum available frequencies.

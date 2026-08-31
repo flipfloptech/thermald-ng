@@ -32,6 +32,7 @@ in
         THERMALD_NG_COOLDOWN = "60s";
         THERMALD_NG_STEPS = "10";
         THERMALD_NG_LOG_INTERVAL = "5m";
+        THERMALD_NG_MIN_FREQ = "1500000";
       };
       description = "Environment variables written to /etc/thermald-ng/config.env.";
     };

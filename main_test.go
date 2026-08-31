@@ -178,6 +178,25 @@ func TestSynthesizeTable(t *testing.T) {
 	}
 }
 
+func TestMinIndexFor(t *testing.T) {
+	freqs := []int{300000, 900000, 1200000}
+	cases := []struct {
+		floor int
+		want  int
+	}{
+		{0, 0},       // no floor keeps the whole table
+		{300000, 0},  // exact match on first entry
+		{500000, 1},  // between entries rounds up to the next step
+		{900000, 1},  // exact match
+		{9999999, 2}, // above range clamps to last (rejected by main)
+	}
+	for _, c := range cases {
+		if got := minIndexFor(freqs, c.floor); got != c.want {
+			t.Errorf("minIndexFor(%d) = %d, want %d", c.floor, got, c.want)
+		}
+	}
+}
+
 func TestNearestIndex(t *testing.T) {
 	freqs := []int{300000, 900000, 1200000}
 	cases := []struct {
