@@ -7,12 +7,16 @@ CONFIGFILE = config.env
 BINARY = thermald-ng
 SERVICE = thermald-ng.service
 
+# Git revision stamped into the binary; `--version` and the startup log
+# report it so a deployed binary can be matched to a commit.
+VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo unknown)
+
 .PHONY: all build test install uninstall clean
 
 all: build
 
 build:
-	go build -o $(BINARY) .
+	go build -ldflags "-X main.version=$(VERSION)" -o $(BINARY) .
 
 test:
 	go vet ./...

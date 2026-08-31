@@ -117,6 +117,7 @@ The service can be configured via command-line flags or environment variables. E
   - CLI: `--min-freq <int>`
   - Env: `THERMALD_NG_MIN_FREQ=<int>`
 - `--dry-run` (CLI only): log intended frequency changes without writing to sysfs
+- `--version` (CLI only): print the version (git revision) and exit. The same version is logged at startup, so `journalctl -u thermald-ng` shows which build is running.
 
 The throttling adjusts the maximum CPU frequency to the next available frequency step in the CPU's frequency table, using the full range from minimum to maximum available frequencies.
 

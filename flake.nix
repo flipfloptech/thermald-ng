@@ -20,6 +20,10 @@
           src = self;
           vendorHash = null; # no external dependencies
 
+          # The flake source has no .git, so Go cannot embed VCS info itself;
+          # stamp the revision flakes track ("-dirty" when the tree is dirty).
+          ldflags = [ "-X main.version=${self.shortRev or (self.dirtyShortRev or "unknown")}" ];
+
           meta = {
             description = "Next-Gen CPU Temperature Monitor and Frequency Throttler";
             homepage = "https://github.com/flipfloptech/thermald-ng";

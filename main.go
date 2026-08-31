@@ -12,12 +12,48 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
+
+// version is stamped at build time via -ldflags "-X main.version=<git rev>"
+// (Makefile, nix flake). Empty for a plain `go build`, in which case
+// buildVersion falls back to the VCS info Go embeds automatically.
+var version = ""
+
+// buildVersion returns the stamped version, the embedded git revision, or
+// "unknown" when neither is available.
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		rev := ""
+		dirty := false
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				dirty = s.Value == "true"
+			}
+		}
+		if rev != "" {
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+			if dirty {
+				rev += "-dirty"
+			}
+			return rev
+		}
+	}
+	return "unknown"
+}
 
 // Sysfs roots. Package-level so tests can point them at a fake tree.
 var (
@@ -426,6 +462,7 @@ func main() {
 	flag.DurationVar(&logInterval, "log-interval", logInterval, "Minimum time between routine temperature log lines; 0 logs every poll (env: THERMALD_NG_LOG_INTERVAL)")
 	flag.IntVar(&minFreq, "min-freq", minFreq, "Lowest frequency in kHz the throttler may set; 0 selects half the table max (env: THERMALD_NG_MIN_FREQ)")
 	flag.BoolVar(&dryRun, "dry-run", dryRun, "Log intended frequency changes without writing to sysfs")
+	showVersion := flag.Bool("version", false, "Print the version (git revision) and exit")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
 		fmt.Fprintf(out, "Usage of %s:\n", os.Args[0])
@@ -437,6 +474,12 @@ func main() {
 		}
 	}
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("thermald-ng %s\n", buildVersion())
+		return
+	}
+	log.Printf("thermald-ng %s", buildVersion())
 
 	if pollInterval <= 0 {
 		log.Fatalf("Poll interval must be positive, got %s", pollInterval)
