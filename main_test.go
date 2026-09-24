@@ -327,6 +327,268 @@ func TestSetMaxFreqAllFail(t *testing.T) {
 	}
 }
 
+// fakeAcpiBase builds a fake /sys/firmware/acpi tree and points acpiBase at
+// it.
+func fakeAcpiBase(t *testing.T, files map[string]string) {
+	t.Helper()
+	base := t.TempDir()
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(base, name), []byte(content+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := acpiBase
+	acpiBase = base
+	t.Cleanup(func() { acpiBase = old })
+}
+
+// pwmBooster returns a fanBooster for the given pwm*_enable paths, bypassing
+// mechanism selection.
+func pwmBooster(paths []string) *fanBooster {
+	return &fanBooster{
+		mechanism:  "hwmon pwm",
+		paths:      paths,
+		boostVal:   pwmModeMax,
+		releaseVal: pwmModeAuto,
+		saved:      make(map[string]string),
+	}
+}
+
+func TestFindFanControls(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp":      {"pwm1_enable": "2"},
+		"nct":     {"pwm1_enable": "5", "pwm2_enable": "5", "fan1_input": "1200"},
+		"chip":    {"temp1_input": "50000"},
+		"k10temp": {"temp1_input": "74125"},
+	})
+	controls := findFanControls()
+	if len(controls) != 3 {
+		t.Fatalf("got %d controls (%v), want 3", len(controls), controls)
+	}
+	for _, c := range controls {
+		if !strings.HasSuffix(c, "_enable") || !strings.Contains(filepath.Base(c), "pwm") {
+			t.Errorf("unexpected control %q", c)
+		}
+	}
+}
+
+func TestFanBoosterEngageRelease(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"pwm1_enable": "2"},
+	})
+	b := pwmBooster(findFanControls())
+
+	if err := b.engage(); err != nil {
+		t.Fatal(err)
+	}
+	if !b.active {
+		t.Fatal("booster not active after engage")
+	}
+	data, err := os.ReadFile(b.paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != pwmModeMax {
+		t.Fatalf("after engage: got %q, want %q (max)", data, pwmModeMax)
+	}
+
+	// A second engage while active must be a no-op, not re-save the mode.
+	if err := b.engage(); err != nil {
+		t.Fatal(err)
+	}
+
+	b.release()
+	if b.active {
+		t.Fatal("booster still active after release")
+	}
+	data, err = os.ReadFile(b.paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "2" {
+		t.Fatalf("after release: got %q, want %q (saved mode)", data, "2")
+	}
+
+	// Releasing when inactive must not write anything.
+	if err := os.WriteFile(b.paths[0], []byte("1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	b.release()
+	data, _ = os.ReadFile(b.paths[0])
+	if string(data) != "1" {
+		t.Fatalf("release while inactive wrote %q, want untouched %q", data, "1")
+	}
+}
+
+func TestFanBoosterReleaseNeverRestoresMax(t *testing.T) {
+	// A control already at full speed when engaged (e.g. left over from a
+	// crashed instance) must be released to automatic, not back to max.
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"pwm1_enable": "0"},
+	})
+	b := pwmBooster(findFanControls())
+	if err := b.engage(); err != nil {
+		t.Fatal(err)
+	}
+	b.release()
+	data, err := os.ReadFile(b.paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != pwmModeAuto {
+		t.Fatalf("after release: got %q, want %q (auto)", data, pwmModeAuto)
+	}
+}
+
+func TestFanBoosterPartialFailure(t *testing.T) {
+	// One control path missing (e.g. device unbound since discovery): the
+	// engage must still succeed for the remaining control.
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"pwm1_enable": "2"},
+	})
+	controls := findFanControls()
+	b := pwmBooster(append([]string{filepath.Join(hwmonBase, "hwmon9", "pwm1_enable")}, controls...))
+
+	if err := b.engage(); err != nil {
+		t.Fatalf("expected success with one writable control, got %v", err)
+	}
+	data, err := os.ReadFile(controls[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != pwmModeMax {
+		t.Fatalf("got %q, want %q (max)", data, pwmModeMax)
+	}
+}
+
+func TestFanBoosterEngageAllFail(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"temp1_input": "50000"},
+	})
+	b := pwmBooster([]string{filepath.Join(hwmonBase, "hwmon9", "pwm1_enable")})
+	if err := b.engage(); err == nil {
+		t.Fatal("expected error when no control can be updated")
+	}
+	if b.active {
+		t.Fatal("booster must not become active when every control failed")
+	}
+}
+
+func TestFanBoosterDryRun(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"pwm1_enable": "2"},
+	})
+	oldDryRun := dryRun
+	dryRun = true
+	defer func() { dryRun = oldDryRun }()
+
+	b := pwmBooster(findFanControls())
+	if err := b.engage(); err != nil {
+		t.Fatal(err)
+	}
+	if !b.active {
+		t.Fatal("dry-run engage must still track state")
+	}
+	data, err := os.ReadFile(b.paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "2\n" {
+		t.Fatalf("dry-run engage wrote to sysfs: got %q", data)
+	}
+	b.release()
+	if b.active {
+		t.Fatal("dry-run release must clear state")
+	}
+}
+
+func TestNewFanBoosterPrefersPwm(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"pwm1_enable": "2"},
+	})
+	fakeAcpiBase(t, map[string]string{
+		"platform_profile":         "balanced",
+		"platform_profile_choices": "low-power balanced performance",
+	})
+	b, err := newFanBooster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.mechanism != "hwmon pwm" {
+		t.Fatalf("mechanism = %q, want hwmon pwm", b.mechanism)
+	}
+	if len(b.paths) != 1 {
+		t.Fatalf("paths = %v, want one pwm control", b.paths)
+	}
+}
+
+func TestNewFanBoosterFallsBackToProfile(t *testing.T) {
+	// The pwm control rejects writes (firmware without fan control, e.g.
+	// hp-wmi on a ZBook Ultra G1a): the booster must fall back to the ACPI
+	// platform profile.
+	fakeHwmonBase(t, map[string]map[string]string{
+		"hp": {"pwm1_enable": "2"},
+	})
+	ro, _ := filepath.Glob(filepath.Join(hwmonBase, "hwmon*", "pwm1_enable"))
+	if err := os.Chmod(ro[0], 0444); err != nil {
+		t.Fatal(err)
+	}
+	fakeAcpiBase(t, map[string]string{
+		"platform_profile":         "balanced",
+		"platform_profile_choices": "low-power balanced performance",
+	})
+	b, err := newFanBooster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.mechanism != "platform profile" {
+		t.Fatalf("mechanism = %q, want platform profile", b.mechanism)
+	}
+
+	if err := b.engage(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(b.paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "performance" {
+		t.Fatalf("after engage: got %q, want performance", data)
+	}
+	b.release()
+	data, _ = os.ReadFile(b.paths[0])
+	if string(data) != "balanced" {
+		t.Fatalf("after release: got %q, want balanced (saved profile)", data)
+	}
+}
+
+func TestNewFanBoosterProfileWithoutPerformance(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"chip": {"temp1_input": "50000"},
+	})
+	fakeAcpiBase(t, map[string]string{
+		"platform_profile":         "balanced",
+		"platform_profile_choices": "low-power balanced",
+	})
+	if _, err := newFanBooster(); err == nil {
+		t.Fatal("expected error when the profile offers no performance choice")
+	}
+}
+
+func TestNewFanBoosterNoMechanism(t *testing.T) {
+	fakeHwmonBase(t, map[string]map[string]string{
+		"chip": {"temp1_input": "50000"},
+	})
+	fakeAcpiBase(t, nil)
+	_, err := newFanBooster()
+	if err == nil {
+		t.Fatal("expected error when neither mechanism exists")
+	}
+	if !strings.Contains(err.Error(), "platform profile") {
+		t.Errorf("error %q must mention the platform profile candidate", err)
+	}
+}
+
 func TestTargetIndex(t *testing.T) {
 	const (
 		threshold = 80.0

@@ -2,6 +2,8 @@
 // up or down through the hardware's frequency table to prevent overheating.
 // When the cpufreq driver exports no discrete table (amd-pstate, intel_pstate),
 // a table is synthesized between the hardware min and max frequencies.
+// With fan boost enabled it additionally forces hwmon-controlled fans to full
+// speed when the throttle floor is reached and the CPU is still overheating.
 package main
 
 import (
@@ -13,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,6 +63,7 @@ var (
 	cpuBase     = "/sys/devices/system/cpu"
 	thermalBase = "/sys/class/thermal"
 	hwmonBase   = "/sys/class/hwmon"
+	acpiBase    = "/sys/firmware/acpi"
 )
 
 // Configuration defaults, overridable via environment variables and CLI flags
@@ -72,7 +76,16 @@ var (
 	steps         = 10               // synthesized table size when the driver exports none
 	logInterval   = 5 * time.Minute  // min time between routine temperature log lines
 	minFreq       = 0                // kHz throttle floor; 0 selects half the table max
+	fanBoost      = false            // force fans to max when out of throttle steps
 	dryRun        = false
+)
+
+// pwm*_enable values defined by the hwmon sysfs interface. Drivers without a
+// duty-cycle knob (e.g. hp-wmi) still accept these two modes when the
+// firmware implements fan control at all.
+const (
+	pwmModeMax  = "0" // full speed
+	pwmModeAuto = "2" // firmware/hardware automatic control
 )
 
 // hwmon device names that report CPU temperature, used when no thermal zone
@@ -133,6 +146,13 @@ func loadEnvConfig() {
 			minFreq = val
 		} else {
 			log.Printf("Ignoring invalid THERMALD_NG_MIN_FREQ=%q: %v", env, err)
+		}
+	}
+	if env := os.Getenv("THERMALD_NG_FAN_BOOST"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			fanBoost = val
+		} else {
+			log.Printf("Ignoring invalid THERMALD_NG_FAN_BOOST=%q: %v", env, err)
 		}
 	}
 }
@@ -389,6 +409,158 @@ func setMaxFreq(freq int) error {
 	return nil
 }
 
+// findFanControls returns every hwmon pwm*_enable attribute, sorted. These
+// accept 0 (full speed) and 2 (automatic control) even on drivers that
+// export no pwm duty-cycle knob (e.g. hp-wmi).
+func findFanControls() []string {
+	paths, _ := filepath.Glob(filepath.Join(hwmonBase, "hwmon*", "pwm*_enable"))
+	sort.Strings(paths)
+	return paths
+}
+
+// probeWrite writes the attribute's current value back to it, verifying it
+// accepts writes without changing state. This detects drivers that expose an
+// attribute the firmware then rejects: hp-wmi on some models (e.g. ZBook
+// Ultra G1a) returns EINVAL for every pwm1_enable write. In dry-run mode a
+// permission error is not disqualifying, so probing works without root.
+func probeWrite(path string) error {
+	cur, err := readFile(path)
+	if err != nil {
+		return err
+	}
+	err = writeFile(path, cur)
+	if err != nil && dryRun && errors.Is(err, os.ErrPermission) {
+		return nil
+	}
+	return err
+}
+
+// fanBooster raises cooling to maximum and restores the previous state
+// afterwards. It is the cooling step below the throttle floor: engaged when
+// the CPU is still overheating with no frequency step left.
+type fanBooster struct {
+	mechanism  string            // description for logs
+	paths      []string          // attributes written on engage
+	boostVal   string            // value meaning "maximum cooling"
+	releaseVal string            // fallback when the saved value is boostVal
+	saved      map[string]string // value at engage time, restored on release
+	active     bool
+}
+
+// newFanBooster selects the boost mechanism: hwmon pwm*_enable controls that
+// accept writes (fans forced to full speed), falling back to the ACPI
+// platform profile (switched to performance, the firmware's most aggressive
+// fan curve) when no pwm control works. Returns an error describing every
+// rejected candidate when neither mechanism is available.
+func newFanBooster() (*fanBooster, error) {
+	var errs []error
+	var pwm []string
+	for _, path := range findFanControls() {
+		if err := probeWrite(path); err != nil {
+			log.Printf("fan boost: skipping %s: %v", path, err)
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		pwm = append(pwm, path)
+	}
+	if len(pwm) > 0 {
+		return &fanBooster{
+			mechanism:  "hwmon pwm",
+			paths:      pwm,
+			boostVal:   pwmModeMax,
+			releaseVal: pwmModeAuto,
+			saved:      make(map[string]string),
+		}, nil
+	}
+
+	profile := filepath.Join(acpiBase, "platform_profile")
+	choices, err := readFile(filepath.Join(acpiBase, "platform_profile_choices"))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("platform profile: %w", err))
+		return nil, errors.Join(errs...)
+	}
+	if !slices.Contains(strings.Fields(choices), "performance") {
+		errs = append(errs, fmt.Errorf("platform profile: no performance choice in %q", choices))
+		return nil, errors.Join(errs...)
+	}
+	if err := probeWrite(profile); err != nil {
+		errs = append(errs, fmt.Errorf("platform profile: %w", err))
+		return nil, errors.Join(errs...)
+	}
+	return &fanBooster{
+		mechanism:  "platform profile",
+		paths:      []string{profile},
+		boostVal:   "performance",
+		releaseVal: "balanced",
+		saved:      make(map[string]string),
+	}, nil
+}
+
+// engage raises every control to the boost value, remembering each control's
+// current value. Partial failures are logged; an error is returned only if
+// no control could be updated. In dry-run mode it only logs and tracks state.
+func (b *fanBooster) engage() error {
+	if b.active {
+		return nil
+	}
+	if dryRun {
+		log.Printf("dry-run: would engage fan boost (%s) via %v", b.mechanism, b.paths)
+		b.active = true
+		return nil
+	}
+	var errs []error
+	updated := 0
+	for _, path := range b.paths {
+		val, err := readFile(path)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		if err := writeFile(path, b.boostVal); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		b.saved[path] = val
+		updated++
+	}
+	if updated == 0 {
+		return errors.Join(errs...)
+	}
+	for _, e := range errs {
+		log.Printf("fan boost: %v", e)
+	}
+	b.active = true
+	return nil
+}
+
+// release restores every control engaged wrote to its saved value. A saved
+// value equal to the boost value (e.g. left over from a crashed instance)
+// falls back to releaseVal so nothing stays stuck at maximum. Failures are
+// logged, not returned: a control stuck at full speed is loud but safe.
+func (b *fanBooster) release() {
+	if !b.active {
+		return
+	}
+	b.active = false
+	if dryRun {
+		log.Printf("dry-run: would release fan boost (%s) via %v", b.mechanism, b.paths)
+		return
+	}
+	for _, path := range b.paths {
+		val, ok := b.saved[path]
+		if !ok {
+			continue
+		}
+		if val == b.boostVal {
+			val = b.releaseVal
+		}
+		if err := writeFile(path, val); err != nil {
+			log.Printf("fan boost release: %s: %v", path, err)
+		}
+		delete(b.saved, path)
+	}
+}
+
 // targetIndex returns the frequency-table index to move to for the given
 // temperature: one step down when above threshold+buffer, one step up when
 // below threshold-buffer and canRestore is set, unchanged inside the
@@ -461,6 +633,7 @@ func main() {
 	flag.IntVar(&steps, "steps", steps, "Frequency steps to synthesize when the driver exports no table (env: THERMALD_NG_STEPS)")
 	flag.DurationVar(&logInterval, "log-interval", logInterval, "Minimum time between routine temperature log lines; 0 logs every poll (env: THERMALD_NG_LOG_INTERVAL)")
 	flag.IntVar(&minFreq, "min-freq", minFreq, "Lowest frequency in kHz the throttler may set; 0 selects half the table max (env: THERMALD_NG_MIN_FREQ)")
+	flag.BoolVar(&fanBoost, "fan-boost", fanBoost, "Force fans to max speed when the throttle floor is reached and the CPU is still above threshold+buffer (env: THERMALD_NG_FAN_BOOST)")
 	flag.BoolVar(&dryRun, "dry-run", dryRun, "Log intended frequency changes without writing to sysfs")
 	showVersion := flag.Bool("version", false, "Print the version (git revision) and exit")
 	flag.Usage = func() {
@@ -518,6 +691,16 @@ func main() {
 		log.Fatalf("Min freq %d kHz leaves no throttle step below table max %d kHz", floor, availableFreqs[maxIndex])
 	}
 
+	var fans *fanBooster
+	if fanBoost {
+		var err error
+		fans, err = newFanBooster()
+		if err != nil {
+			log.Fatalf("Fan boost enabled but no working mechanism found: %v", err)
+		}
+		log.Printf("Fan boost enabled via %s: %v", fans.mechanism, fans.paths)
+	}
+
 	log.Printf("Available frequencies (%s): %v kHz", source, availableFreqs)
 	log.Printf("Throttle range %d-%d kHz (floor %d kHz, %d of %d steps usable)", availableFreqs[minIndex], availableFreqs[maxIndex], floor, maxIndex-minIndex+1, len(availableFreqs))
 	log.Printf("Threshold %.1f°C, buffer %.1f°C, poll interval %s, restore cooldown %s, log interval %s", thresholdTemp, buffer, pollInterval, cooldown, logInterval)
@@ -566,6 +749,30 @@ func main() {
 			canRestore := time.Since(lastChange) >= cooldown
 			extra := ""
 			changed := false
+			// The fan boost is the cooling step below the throttle floor:
+			// engaged immediately when overheating with no frequency step
+			// left, released (cooldown permitting) before the cap may step
+			// back up.
+			if fans != nil {
+				switch {
+				case !fans.active && temp > thresholdTemp+buffer && currentIndex == minIndex:
+					if err := fans.engage(); err != nil {
+						log.Printf("Failed to engage fan boost: %v", err)
+					} else {
+						lastChange = time.Now()
+						changed = true
+						extra = fmt.Sprintf(" (throttle floor reached, fan boost engaged via %s)", fans.mechanism)
+					}
+				case fans.active && temp < thresholdTemp-buffer && canRestore:
+					fans.release()
+					lastChange = time.Now()
+					changed = true
+					extra = " (fan boost released)"
+				}
+			}
+			// The cap may only step back up once the cooldown has elapsed
+			// and the fan boost has been released.
+			canRestore = time.Since(lastChange) >= cooldown && (fans == nil || !fans.active)
 			if target := targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex, canRestore); target != currentIndex {
 				action := "throttling"
 				if target > currentIndex {
@@ -586,7 +793,7 @@ func main() {
 					}
 					extra = fmt.Sprintf(" (%s: %d -> %d kHz, actual %d kHz)", action, oldFreq, newFreq, actual)
 				}
-			} else if !canRestore && targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex, true) != currentIndex {
+			} else if extra == "" && !canRestore && targetIndex(temp, thresholdTemp, buffer, currentIndex, minIndex, maxIndex, true) != currentIndex {
 				remaining := (cooldown - time.Since(lastChange)).Round(time.Second)
 				extra = fmt.Sprintf(" (restore deferred, cooldown %s remaining)", remaining)
 			}
@@ -602,6 +809,10 @@ func main() {
 		select {
 		case sig := <-sigCh:
 			log.Printf("Received %s, restoring max frequency to %d kHz (table max)", sig, restoreFreq)
+			if fans != nil && fans.active {
+				log.Printf("Releasing fan boost")
+				fans.release()
+			}
 			if err := setMaxFreq(restoreFreq); err != nil {
 				log.Printf("Failed to restore max freq: %v", err)
 			}

@@ -16,6 +16,7 @@ This is a systemd service that monitors CPU temperature and adjusts the maximum 
 - Coexists with other frequency managers (power profile daemons, firmware): external changes to the frequency cap are detected each poll and adopted rather than overwritten
 - Configurable via CLI flags or environment variables
 - Never throttles below a configurable floor (default: half the maximum frequency), because capping every core at the table's lowest frequencies can make the system unresponsive
+- Optional fan boost (`--fan-boost`): when the throttle floor is reached and the CPU is still above threshold + buffer, cooling is raised to maximum, then restored once the temperature drops below threshold - buffer. Fans are forced to full speed via hwmon `pwm*_enable` when the driver accepts writes; on machines whose firmware rejects that (e.g. hp-wmi on some HP models, which exposes the attribute but returns EINVAL), the ACPI platform profile is switched to `performance` instead, engaging the firmware's most aggressive fan curve. Each candidate is probed at startup by writing its current value back, so a dead control is never relied on
 - Restores the maximum frequency on shutdown (SIGINT/SIGTERM), so a stopped service never leaves the CPU throttled
 - Supports `--dry-run` for testing without root: logs intended frequency changes without writing to sysfs
 - Logs set vs. actual frequencies for debugging
@@ -116,6 +117,9 @@ The service can be configured via command-line flags or environment variables. E
 - `minFreq`: Lowest frequency in kHz the throttler may set (default 0 = half the table max). Throttling stops at the lowest table entry at or above this floor.
   - CLI: `--min-freq <int>`
   - Env: `THERMALD_NG_MIN_FREQ=<int>`
+- `fanBoost`: Raise cooling to maximum when the throttle floor is reached and the temperature is still above threshold + buffer (default false). Two mechanisms, probed at startup: hwmon `pwm*_enable` controls that accept writes get `0` (full speed); otherwise `/sys/firmware/acpi/platform_profile` is switched to `performance`. The previous value is remembered and restored once the temperature drops below threshold - buffer (on the same cooldown as frequency restores) and on shutdown; a stale boost value is never restored, so a crashed instance cannot leave cooling pinned at maximum. Startup fails when neither mechanism works.
+  - CLI: `--fan-boost`
+  - Env: `THERMALD_NG_FAN_BOOST=<bool>`
 - `--dry-run` (CLI only): log intended frequency changes without writing to sysfs
 - `--version` (CLI only): print the version (git revision) and exit. The same version is logged at startup, so `journalctl -u thermald-ng` shows which build is running.
 
